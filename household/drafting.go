@@ -3,6 +3,7 @@ package household
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 // Planner is the planning workflow: it produces a household's draft plan and publishes it to the
@@ -37,6 +38,10 @@ func (p *Planner) DraftDinnerRevisedEvents() *DraftDinnerRevisedEvents {
 // so a revision that a subscriber could not publish is rejected rather than stored and then reported
 // as a failure. An error from validate is returned from ReviseDinner wrapped in ErrInvalidInput. The
 // telegram package's ValidateDinnerRevision applies the rules its message formatter enforces.
+//
+// ValidateRevisionsWith writes an unsynchronized field, so it must be called while wiring up the
+// planner, before any goroutine calls ReviseDinner. Calling it concurrently with ReviseDinner is a
+// data race. A planner that never has it called does not validate revisions.
 func (p *Planner) ValidateRevisionsWith(validate func(DraftDinner) error) {
 	p.revisionValidator = validate
 }
@@ -72,33 +77,32 @@ func (p *Planner) CreateDraftPlan(ctx context.Context, householdID string, night
 }
 
 // ReviseDinner replaces one night's dinner with meal, as when a member asks for a different dinner.
-// The household's preferences for that night are resolved first, and a meal that breaks any hard
-// constraint of a member present that night yields ErrHardConstraint with nothing stored or
-// published. A night that is not in the household's current draft yields ErrNightNotDrafted, and a
-// dinner that fails the validator set by ValidateRevisionsWith yields ErrInvalidInput, again with
-// nothing stored or published. Otherwise the household's stored dinner for the night is replaced and
-// the revision is published to every subscriber of DraftDinnerRevisedEvents.
+// The meal's title and description are stored with surrounding whitespace trimmed.
+//
+// Checks run in this order, and the first failure is returned with nothing stored or published:
+//
+//  1. a night that is not a YYYY-MM-DD date yields ErrInvalidInput;
+//  2. an unknown household yields ErrHouseholdNotFound;
+//  3. a meal that breaks a hard constraint of a member present that night yields ErrHardConstraint;
+//  4. a dinner that fails the validator set by ValidateRevisionsWith yields ErrInvalidInput;
+//  5. a night that is not in the household's current draft yields ErrNightNotDrafted.
+//
+// The drafted-night check is last because it is made by the save itself, as a conditional update
+// inside the save's transaction. That keeps it atomic with the write, so a concurrent CreateDraftPlan
+// cannot replace the draft in between and have a removed night re-created. The consequence is that
+// an unsafe meal for an undrafted night reports ErrHardConstraint rather than ErrNightNotDrafted, so
+// a hard constraint is never masked. Otherwise the stored dinner for the night is replaced and the
+// revision is published to every subscriber of DraftDinnerRevisedEvents.
 func (p *Planner) ReviseDinner(ctx context.Context, householdID, night string, meal Meal) error {
-	drafted, err := p.households.DraftDinners(ctx, householdID)
-	if err != nil {
+	if err := validateNight(night); err != nil {
 		return err
 	}
-	found := false
-	for _, existing := range drafted {
-		if existing.Night == night {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("%w: %s", ErrNightNotDrafted, night)
-	}
 
-	// The hard-constraint check below and the SaveDraftDinners write further down run in separate
-	// transactions, so a preference or away night changed in between is not reflected in the meal
-	// that gets stored. That window is accepted for now: a revision is a single member's quick
-	// request, the window is milliseconds wide, and closing it would mean one transaction spanning
-	// the preference reads and the save.
+	// The hard-constraint check below and the save further down run in separate transactions, so a
+	// preference or away night changed in between is not reflected in the meal that gets stored.
+	// That window is accepted for now: a revision is a single member's quick request, the window is
+	// milliseconds wide, and closing it would mean one transaction spanning the preference reads and
+	// the save.
 	preferences, err := p.households.NightPreferences(ctx, householdID, night)
 	if err != nil {
 		return err
@@ -107,13 +111,13 @@ func (p *Planner) ReviseDinner(ctx context.Context, householdID, night string, m
 		return fmt.Errorf("%w: %q on %s", ErrHardConstraint, meal.Title, night)
 	}
 
-	dinner := DraftDinner{Night: night, Title: meal.Title, Description: meal.Description}
+	dinner := DraftDinner{Night: night, Title: strings.TrimSpace(meal.Title), Description: strings.TrimSpace(meal.Description)}
 	if p.revisionValidator != nil {
 		if err := p.revisionValidator(dinner); err != nil {
 			return fmt.Errorf("%w: revised dinner on %s: %w", ErrInvalidInput, night, err)
 		}
 	}
-	if err := p.households.SaveDraftDinners(ctx, householdID, dinner); err != nil {
+	if err := p.households.reviseDraftDinner(ctx, householdID, dinner); err != nil {
 		return err
 	}
 	if err := p.revisions.Publish(ctx, DraftDinnerRevised{HouseholdID: householdID, Dinner: dinner}); err != nil {
