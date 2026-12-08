@@ -126,6 +126,11 @@ CREATE TABLE IF NOT EXISTS magic_link (
         ON DELETE CASCADE
 );
 
+-- SQLite does not index foreign-key child columns, so without this every
+-- ON DELETE CASCADE from member scans the whole table.
+CREATE INDEX IF NOT EXISTS magic_link_member
+    ON magic_link (member_id);
+
 -- Lifecycle rules live in triggers rather than CHECK constraints because
 -- CREATE TABLE IF NOT EXISTS cannot add constraints to an existing table,
 -- whereas these triggers are installed on existing databases as well.
@@ -198,6 +203,9 @@ CREATE TABLE IF NOT EXISTS web_session (
         REFERENCES member (id)
         ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS web_session_member
+    ON web_session (member_id);
 
 -- Telegram identities are linked by a member first issuing a one-time code
 -- from an authenticated interface and then sending it to the bot. These are

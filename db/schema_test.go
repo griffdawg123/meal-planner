@@ -1008,3 +1008,43 @@ func execTelegramLinkCode(database *sql.DB, hash any, memberID string, createdAt
 	)
 	return err
 }
+
+func TestMemberForeignKeyIndexes(t *testing.T) {
+	database := newTestDatabase(t)
+
+	for _, tc := range []struct{ index, table string }{
+		{"magic_link_member", "magic_link"},
+		{"web_session_member", "web_session"},
+	} {
+		var table, column string
+		if err := database.QueryRow(
+			`SELECT m.tbl_name, i.name
+			FROM sqlite_master m, pragma_index_info(m.name) i
+			WHERE m.type = 'index' AND m.name = ?`, tc.index,
+		).Scan(&table, &column); err != nil {
+			t.Fatalf("read index %s: %v", tc.index, err)
+		}
+		if table != tc.table || column != "member_id" {
+			t.Fatalf("index %s is on %s(%s), want %s(member_id)", tc.index, table, column, tc.table)
+		}
+
+		var plan string
+		rows, err := database.Query(`EXPLAIN QUERY PLAN DELETE FROM `+tc.table+` WHERE member_id = ?`, "member-1")
+		if err != nil {
+			t.Fatalf("explain delete from %s: %v", tc.table, err)
+		}
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan plan: %v", err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if !strings.Contains(plan, tc.index) {
+			t.Fatalf("delete from %s does not use %s: %s", tc.table, tc.index, plan)
+		}
+	}
+}
