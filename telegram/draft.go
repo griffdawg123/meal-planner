@@ -7,7 +7,7 @@ import (
 	"html"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"unicode/utf16"
 )
 
 // ParseMode is the Telegram Bot API parse_mode that messages from this package must be sent with.
@@ -16,8 +16,16 @@ const ParseMode = "HTML"
 // nightLayout is the YYYY-MM-DD format of a household-local dinner date.
 const nightLayout = "2006-01-02"
 
-// MaxMessageLength is the Telegram Bot API limit on a message's text after entity parsing, in
-// Unicode code points.
+// MaxMessageLength is the Telegram Bot API limit on a message's text after entity parsing. It is
+// measured here in UTF-16 code units.
+//
+// The unit is unconfirmed. The Bot API docs say only that sendMessage text must be "1-4096
+// characters after entities parsing", while documenting entity offsets and lengths in UTF-16 code
+// units, and no empirical sendMessage test with a message straddling 4096 has been run. Code
+// points and UTF-16 units differ for characters outside the Basic Multilingual Plane, such as 🍜
+// (1 code point, 2 units). Counting UTF-16 units never undercounts under either rule, so it is the
+// safe choice; the cost is rejecting a few emoji-heavy messages slightly early. If a real test
+// shows Telegram counts code points, switch to utf8.RuneCountInString and record the evidence here.
 const MaxMessageLength = 4096
 
 // ErrInvalidDraft identifies a draft plan that cannot be formatted as a message.
@@ -64,8 +72,8 @@ func FormatDraftPlan(dinners []DraftDinner) (string, error) {
 		fmt.Fprintf(&message, "\n\n<b>%s%s</b>\n%s", heading, html.EscapeString(title), html.EscapeString(description))
 		fmt.Fprintf(&visible, "\n\n%s%s\n%s", heading, title, description)
 	}
-	if length := utf8.RuneCountInString(visible.String()); length > MaxMessageLength {
-		return "", fmt.Errorf("%w: %d characters, limit %d", ErrMessageTooLong, length, MaxMessageLength)
+	if length := len(utf16.Encode([]rune(visible.String()))); length > MaxMessageLength {
+		return "", fmt.Errorf("%w: %d UTF-16 code units, limit %d", ErrMessageTooLong, length, MaxMessageLength)
 	}
 	return message.String(), nil
 }
