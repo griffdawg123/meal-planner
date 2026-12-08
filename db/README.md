@@ -148,3 +148,7 @@ Telegram account immediately becomes unlinked and their outstanding codes stop w
 
 SQLite foreign-key enforcement is connection-local. The schema enables it while applying the DDL;
 every application connection must also execute `PRAGMA foreign_keys = ON`.
+
+The `draft_dinner` table holds the current draft dinner for each household night, keyed by
+`(household_id, night)` and replaced when that night is revised. It is deliberately minimal: it
+stores nights, not a plan entity, so there is no plan identity, status or history yet.

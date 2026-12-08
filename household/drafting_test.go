@@ -52,6 +52,13 @@ func TestPlannerCreateDraftPlan(t *testing.T) {
 		if !reflect.DeepEqual(published, want) {
 			t.Errorf("published events: got %+v, want %+v", published, want)
 		}
+		stored, err := service.DraftDinners(context.Background(), created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if !reflect.DeepEqual(stored, want[0].Dinners) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want[0].Dinners)
+		}
 	})
 
 	t.Run("publishes nothing when no draft can be planned", func(t *testing.T) {
@@ -106,10 +113,11 @@ func TestPlannerCreateDraftPlan(t *testing.T) {
 func TestPlannerReviseDinner(t *testing.T) {
 	satay := household.Meal{Title: "Satay chicken", Description: "Chicken skewers with peanut sauce.", Conflicts: []string{"peanuts"}}
 	padThai := household.Meal{Title: "Pad thai", Description: "Rice noodles with tofu and lime."}
+	minestrone := household.Meal{Title: "Minestrone", Description: "Vegetable soup with pasta."}
 
 	// newAllergicHousehold creates a household whose founder is allergic to peanuts and a planner that
-	// records every draft it publishes.
-	newAllergicHousehold := func(t *testing.T) (*household.Service, household.Household, *household.Planner, *[]household.DraftPlanCreated) {
+	// records every revision and every draft plan it publishes.
+	newAllergicHousehold := func(t *testing.T) (*household.Service, household.Household, *household.Planner, *[]household.DraftDinnerRevised, *[]household.DraftPlanCreated) {
 		t.Helper()
 		service := household.NewService(newTestDatabase(t))
 		created, err := service.CreateHousehold(context.Background(), "Household", "Australia/Sydney", "Founder")
@@ -120,44 +128,93 @@ func TestPlannerReviseDinner(t *testing.T) {
 			t.Fatalf("add founder allergy: %v", err)
 		}
 		var events household.DraftPlanEvents
-		published := &[]household.DraftPlanCreated{}
+		drafts := &[]household.DraftPlanCreated{}
 		events.Subscribe(func(_ context.Context, event household.DraftPlanCreated) error {
-			*published = append(*published, event)
+			*drafts = append(*drafts, event)
 			return nil
 		})
-		return service, created, household.NewPlanner(service, &events), published
+		planner := household.NewPlanner(service, &events)
+		revisions := &[]household.DraftDinnerRevised{}
+		planner.DraftDinnerRevisedEvents().Subscribe(func(_ context.Context, event household.DraftDinnerRevised) error {
+			*revisions = append(*revisions, event)
+			return nil
+		})
+		return service, created, planner, revisions, drafts
 	}
 
-	t.Run("publishes the revised dinner when it meets every present member's hard constraints", func(t *testing.T) {
-		_, created, planner, published := newAllergicHousehold(t)
+	t.Run("stores the revised dinner and publishes a revision, not a draft plan", func(t *testing.T) {
+		service, created, planner, revisions, drafts := newAllergicHousehold(t)
 
 		if err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", padThai); err != nil {
 			t.Fatalf("revise dinner: got %v, want nil", err)
 		}
 
-		want := []household.DraftPlanCreated{{
-			HouseholdID: created.ID,
-			Dinners:     []household.DraftDinner{{Night: "2026-10-05", Title: "Pad thai", Description: "Rice noodles with tofu and lime."}},
-		}}
-		if !reflect.DeepEqual(*published, want) {
-			t.Errorf("published events: got %+v, want %+v", *published, want)
+		wantDinner := household.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: "Rice noodles with tofu and lime."}
+		want := []household.DraftDinnerRevised{{HouseholdID: created.ID, Dinner: wantDinner}}
+		if !reflect.DeepEqual(*revisions, want) {
+			t.Errorf("published revisions: got %+v, want %+v", *revisions, want)
+		}
+		if len(*drafts) != 0 {
+			t.Errorf("published draft plans: got %+v, want none", *drafts)
+		}
+		stored, err := service.DraftDinners(context.Background(), created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if want := []household.DraftDinner{wantDinner}; !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
 		}
 	})
 
-	t.Run("blocks a dinner that breaks a present member's allergy and publishes nothing", func(t *testing.T) {
-		_, created, planner, published := newAllergicHousehold(t)
+	t.Run("replaces the dinner a draft plan stored for that night and keeps the other nights", func(t *testing.T) {
+		service, created, planner, _, _ := newAllergicHousehold(t)
+		candidates := []household.Meal{padThai}
+		if _, err := planner.CreateDraftPlan(context.Background(), created.ID, []string{"2026-10-05", "2026-10-06"}, candidates, nil); err != nil {
+			t.Fatalf("create draft plan: %v", err)
+		}
+
+		if err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-06", minestrone); err != nil {
+			t.Fatalf("revise dinner: got %v, want nil", err)
+		}
+
+		stored, err := service.DraftDinners(context.Background(), created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		want := []household.DraftDinner{
+			{Night: "2026-10-05", Title: "Pad thai", Description: "Rice noodles with tofu and lime."},
+			{Night: "2026-10-06", Title: "Minestrone", Description: "Vegetable soup with pasta."},
+		}
+		if !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
+		}
+	})
+
+	t.Run("blocks a dinner that breaks a present member's allergy, changing and publishing nothing", func(t *testing.T) {
+		service, created, planner, revisions, drafts := newAllergicHousehold(t)
+		if err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", padThai); err != nil {
+			t.Fatalf("revise dinner: %v", err)
+		}
+		*revisions = nil
 
 		err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", satay)
 		if !errors.Is(err, household.ErrHardConstraint) {
 			t.Errorf("revise dinner: got %v, want it to wrap %v", err, household.ErrHardConstraint)
 		}
-		if len(*published) != 0 {
-			t.Errorf("published events: got %+v, want none", *published)
+		if len(*revisions) != 0 || len(*drafts) != 0 {
+			t.Errorf("published: got revisions %+v and drafts %+v, want none", *revisions, *drafts)
+		}
+		stored, err := service.DraftDinners(context.Background(), created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if want := []household.DraftDinner{{Night: "2026-10-05", Title: "Pad thai", Description: "Rice noodles with tofu and lime."}}; !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
 		}
 	})
 
 	t.Run("allows a dinner that only breaks the allergy of a member who is away that night", func(t *testing.T) {
-		service, created, planner, published := newAllergicHousehold(t)
+		service, created, planner, revisions, _ := newAllergicHousehold(t)
 		if err := service.RecordAwayNights(context.Background(), created.ID, created.CreatorID, "2026-10-05"); err != nil {
 			t.Fatalf("record away night: %v", err)
 		}
@@ -165,20 +222,35 @@ func TestPlannerReviseDinner(t *testing.T) {
 		if err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", satay); err != nil {
 			t.Fatalf("revise dinner: got %v, want nil", err)
 		}
-		if len(*published) != 1 {
-			t.Errorf("published events: got %d, want 1", len(*published))
+		if len(*revisions) != 1 {
+			t.Errorf("published revisions: got %d, want 1", len(*revisions))
 		}
 	})
 
-	t.Run("reports an unknown household and publishes nothing", func(t *testing.T) {
-		_, _, planner, published := newAllergicHousehold(t)
+	t.Run("reports an unknown household, storing and publishing nothing", func(t *testing.T) {
+		_, _, planner, revisions, _ := newAllergicHousehold(t)
 
 		err := planner.ReviseDinner(context.Background(), "no-such-household", "2026-10-05", padThai)
 		if !errors.Is(err, household.ErrHouseholdNotFound) {
 			t.Errorf("revise dinner: got %v, want it to wrap %v", err, household.ErrHouseholdNotFound)
 		}
-		if len(*published) != 0 {
-			t.Errorf("published events: got %+v, want none", *published)
+		if len(*revisions) != 0 {
+			t.Errorf("published revisions: got %+v, want none", *revisions)
+		}
+	})
+
+	t.Run("keeps the stored revision and reports a subscriber failure", func(t *testing.T) {
+		service, created, planner, _, _ := newAllergicHousehold(t)
+		subscriberErr := errors.New("telegram unavailable")
+		planner.DraftDinnerRevisedEvents().Subscribe(func(context.Context, household.DraftDinnerRevised) error { return subscriberErr })
+
+		err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", padThai)
+		if !errors.Is(err, subscriberErr) {
+			t.Errorf("revise dinner: got %v, want it to wrap %v", err, subscriberErr)
+		}
+		stored, _ := service.DraftDinners(context.Background(), created.ID)
+		if len(stored) != 1 {
+			t.Errorf("stored dinners: got %+v, want the revision kept", stored)
 		}
 	})
 }

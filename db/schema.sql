@@ -265,4 +265,23 @@ CREATE TABLE IF NOT EXISTS telegram_link_attempt (
                            CHECK (typeof(window_started_at) = 'integer')
 ) WITHOUT ROWID;
 
+-- The current draft dinner for each household night: one row per night, replaced
+-- when the night is revised.
+CREATE TABLE IF NOT EXISTS draft_dinner (
+    household_id TEXT NOT NULL
+                      CHECK (household_id <> ''),
+    night        TEXT NOT NULL
+                      CHECK (typeof(night) = 'text' AND night IS date(night)),
+    title        TEXT NOT NULL
+                      CHECK (title <> ''),
+    description  TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+                      DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    PRIMARY KEY (household_id, night),
+    FOREIGN KEY (household_id)
+        REFERENCES household (id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
 COMMIT;

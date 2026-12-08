@@ -1,0 +1,80 @@
+package household
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+)
+
+// SaveDraftDinners stores dinners as the household's draft dinner for their nights, replacing any
+// dinner already stored for the same night. Either every dinner is stored or none is.
+func (s *Service) SaveDraftDinners(ctx context.Context, householdID string, dinners ...DraftDinner) error {
+	for _, dinner := range dinners {
+		if err := validateNight(dinner.Night); err != nil {
+			return err
+		}
+		if strings.TrimSpace(dinner.Title) == "" {
+			return fmt.Errorf("%w: dinner on %s has no title", ErrInvalidInput, dinner.Night)
+		}
+	}
+
+	tx, err := s.database.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%w: begin save draft dinners: %v", ErrInternal, err)
+	}
+	defer tx.Rollback()
+
+	if err := requireHousehold(ctx, tx, householdID); err != nil {
+		return err
+	}
+	for _, dinner := range dinners {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO draft_dinner (household_id, night, title, description)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT (household_id, night) DO UPDATE SET
+				title = excluded.title,
+				description = excluded.description,
+				updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+		`, householdID, dinner.Night, dinner.Title, dinner.Description); err != nil {
+			return fmt.Errorf("%w: save draft dinner: %v", ErrInternal, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: commit save draft dinners: %v", ErrInternal, err)
+	}
+	return nil
+}
+
+// DraftDinners returns the household's stored draft dinners, earliest night first.
+func (s *Service) DraftDinners(ctx context.Context, householdID string) ([]DraftDinner, error) {
+	tx, err := s.database.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("%w: begin list draft dinners: %v", ErrInternal, err)
+	}
+	defer tx.Rollback()
+
+	if err := requireHousehold(ctx, tx, householdID); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT night, title, description FROM draft_dinner WHERE household_id = ? ORDER BY night
+	`, householdID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: list draft dinners: %v", ErrInternal, err)
+	}
+	defer rows.Close()
+
+	dinners := []DraftDinner{}
+	for rows.Next() {
+		var dinner DraftDinner
+		if err := rows.Scan(&dinner.Night, &dinner.Title, &dinner.Description); err != nil {
+			return nil, fmt.Errorf("%w: read draft dinner: %v", ErrInternal, err)
+		}
+		dinners = append(dinners, dinner)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: list draft dinners: %v", ErrInternal, err)
+	}
+	return dinners, nil
+}

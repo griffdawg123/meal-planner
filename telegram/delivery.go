@@ -30,6 +30,20 @@ func DeliverDraftPlan(ctx context.Context, sender Sender, recipients []Recipient
 	if err != nil {
 		return err
 	}
+	return deliver(ctx, sender, recipients, message)
+}
+
+// DeliverDinnerRevision formats the revised dinner and sends it to every linked recipient, as
+// DeliverDraftPlan does for a whole plan.
+func DeliverDinnerRevision(ctx context.Context, sender Sender, recipients []Recipient, dinner DraftDinner) error {
+	message, err := FormatDinnerRevision(dinner)
+	if err != nil {
+		return err
+	}
+	return deliver(ctx, sender, recipients, message)
+}
+
+func deliver(ctx context.Context, sender Sender, recipients []Recipient, message string) error {
 	var failures []error
 	for _, recipient := range recipients {
 		if recipient.TelegramUserID == 0 {
