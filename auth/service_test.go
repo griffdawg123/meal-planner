@@ -616,3 +616,32 @@ func countRows(t *testing.T, database *sql.DB, table string) int {
 	}
 	return count
 }
+
+func TestPruneStatementsUseIndexes(t *testing.T) {
+	database := newTestDatabase(t)
+
+	for index, stmt := range auth.PruneStatements() {
+		args := make([]any, stmt.Params)
+		for i := range args {
+			args[i] = 0
+		}
+		rows, err := database.Query(`EXPLAIN QUERY PLAN `+stmt.SQL, args...)
+		if err != nil {
+			t.Fatalf("explain %q: %v", stmt.SQL, err)
+		}
+		var plan string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan plan: %v", err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if !strings.Contains(plan, index) {
+			t.Errorf("%q does not use %s: %s", stmt.SQL, index, plan)
+		}
+	}
+}

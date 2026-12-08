@@ -203,20 +203,30 @@ func (s *Service) maybePruneExpired(ctx context.Context, now time.Time) {
 	}
 }
 
-// pruneExpired deletes magic links that were used or have expired and sessions that have expired,
-// so those tables do not grow without bound. It runs opportunistically on a sample of requests and verifications (see pruneOneIn);
-// callers treat its failure as non-fatal. Each table is pruned independently: a failure on one
-// does not skip the other, and all failures are returned joined.
+// The prune statements, each shaped so an index can serve it (tests plan these exact strings).
+// SQLite cannot serve "used_at IS NOT NULL OR expires_at <= ?" with single-column indexes, so
+// magic links are pruned with two statements: expired links use magic_link_expires_at and used
+// links use the partial index magic_link_used.
+const (
+	pruneExpiredLinksSQL = `DELETE FROM magic_link WHERE expires_at <= ?`
+	pruneUsedLinksSQL    = `DELETE FROM magic_link WHERE used_at IS NOT NULL`
+	pruneSessionsSQL     = `DELETE FROM web_session WHERE expires_at <= ?`
+)
+
+// pruneExpired deletes magic links that were used or have expired and sessions that have
+// expired, so those tables do not grow without bound. It runs opportunistically on a sample of
+// requests and verifications (see pruneOneIn); callers treat its failure as non-fatal. Each
+// statement is attempted independently: a failure on one does not skip the others, and all
+// failures are returned joined.
 func (s *Service) pruneExpired(ctx context.Context, now time.Time) error {
 	var errs []error
-	if _, err := s.database.ExecContext(ctx, `
-		DELETE FROM magic_link WHERE used_at IS NOT NULL OR expires_at <= ?
-	`, now.Unix()); err != nil {
-		errs = append(errs, fmt.Errorf("prune magic links: %w", err))
+	if _, err := s.database.ExecContext(ctx, pruneExpiredLinksSQL, now.Unix()); err != nil {
+		errs = append(errs, fmt.Errorf("prune magic links (expired): %w", err))
 	}
-	if _, err := s.database.ExecContext(ctx, `
-		DELETE FROM web_session WHERE expires_at <= ?
-	`, now.Unix()); err != nil {
+	if _, err := s.database.ExecContext(ctx, pruneUsedLinksSQL); err != nil {
+		errs = append(errs, fmt.Errorf("prune magic links (used): %w", err))
+	}
+	if _, err := s.database.ExecContext(ctx, pruneSessionsSQL, now.Unix()); err != nil {
 		errs = append(errs, fmt.Errorf("prune sessions: %w", err))
 	}
 	return errors.Join(errs...)
