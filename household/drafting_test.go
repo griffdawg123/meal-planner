@@ -182,3 +182,50 @@ func TestPlannerReviseDinner(t *testing.T) {
 		}
 	})
 }
+
+func TestPlannerConfirmPlan(t *testing.T) {
+	setup := func(t *testing.T) (*household.Planner, household.Household, household.Household, *[]household.PlanConfirmed) {
+		t.Helper()
+		service := household.NewService(newTestDatabase(t))
+		created, err := service.CreateHousehold(context.Background(), "Household", "Australia/Sydney", "Founder")
+		if err != nil {
+			t.Fatalf("create household: %v", err)
+		}
+		other, err := service.CreateHousehold(context.Background(), "Other", "Australia/Sydney", "Other Founder")
+		if err != nil {
+			t.Fatalf("create other household: %v", err)
+		}
+		planner := household.NewPlanner(service, &household.DraftPlanEvents{})
+		var published []household.PlanConfirmed
+		planner.PlanConfirmedEvents().Subscribe(func(_ context.Context, event household.PlanConfirmed) error {
+			published = append(published, event)
+			return nil
+		})
+		return planner, created, other, &published
+	}
+
+	t.Run("publishes the confirmation of a member of the household", func(t *testing.T) {
+		planner, created, _, published := setup(t)
+
+		if err := planner.ConfirmPlan(context.Background(), created.ID, created.CreatorID); err != nil {
+			t.Fatalf("confirm plan: got %v, want nil", err)
+		}
+
+		want := []household.PlanConfirmed{{HouseholdID: created.ID, MemberID: created.CreatorID}}
+		if !reflect.DeepEqual(*published, want) {
+			t.Errorf("published events: got %+v, want %+v", *published, want)
+		}
+	})
+
+	t.Run("publishes nothing for a member of another household", func(t *testing.T) {
+		planner, created, other, published := setup(t)
+
+		err := planner.ConfirmPlan(context.Background(), created.ID, other.CreatorID)
+		if !errors.Is(err, household.ErrPermissionDenied) {
+			t.Errorf("confirm plan: got %v, want it to wrap %v", err, household.ErrPermissionDenied)
+		}
+		if len(*published) != 0 {
+			t.Errorf("published events: got %+v, want none", *published)
+		}
+	})
+}

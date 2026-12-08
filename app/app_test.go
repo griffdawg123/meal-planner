@@ -182,6 +182,28 @@ func TestTelegramBlockedMutations(t *testing.T) {
 			t.Errorf("away nights: got %+v, want %+v", stored, want)
 		}
 	})
+
+	t.Run("confirming a plan reaches the planning workflow and the member is told it is confirmed", func(t *testing.T) {
+		application, sender, created, _ := newLinkedHousehold(t)
+		var confirmed []household.PlanConfirmed
+		application.Planner.PlanConfirmedEvents().Subscribe(func(_ context.Context, event household.PlanConfirmed) error {
+			confirmed = append(confirmed, event)
+			return nil
+		})
+
+		if err := application.Commands.ConfirmPlan(context.Background(), 1001); err != nil {
+			t.Fatalf("confirm plan: got %v, want nil", err)
+		}
+
+		wantConfirmed := []household.PlanConfirmed{{HouseholdID: created.ID, MemberID: created.CreatorID}}
+		if !reflect.DeepEqual(confirmed, wantConfirmed) {
+			t.Errorf("confirmed plans: got %+v, want %+v", confirmed, wantConfirmed)
+		}
+		want := []sentMessage{{ChatID: 1001, Text: telegram.PlanConfirmedReply, ParseMode: telegram.ParseMode}}
+		if !reflect.DeepEqual(sender.sent, want) {
+			t.Fatalf("sent messages: got %+v, want %+v", sender.sent, want)
+		}
+	})
 }
 
 type sentMessage struct {

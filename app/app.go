@@ -32,6 +32,6 @@ func New(database *sql.DB, sender telegram.Sender) *App {
 		Auth:            authentication,
 		DraftPlanEvents: events,
 		Planner:         planner,
-		Commands:        telegram.NewCommands(authentication, households, planner, sender),
+		Commands:        telegram.NewCommands(authentication, households, planner, planner, sender),
 	}
 }
