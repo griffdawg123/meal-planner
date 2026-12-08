@@ -12,6 +12,8 @@ import (
 	"net/mail"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 const (
@@ -26,6 +28,8 @@ var (
 	ErrIdentityNotFound = errors.New("web identity not found")
 	// ErrMemberNotFound identifies a member that does not belong to the given household.
 	ErrMemberNotFound = errors.New("auth member not found")
+	// ErrEmailAlreadyLinked identifies an email that is already linked to a member.
+	ErrEmailAlreadyLinked = errors.New("email already linked")
 	// ErrInvalidMagicLink identifies an unknown, expired, or already-used magic link.
 	ErrInvalidMagicLink = errors.New("invalid magic link")
 	// ErrInvalidSession identifies an unknown or expired web session.
@@ -71,6 +75,9 @@ func (s *Service) LinkEmail(ctx context.Context, householdID, memberID, email st
 		SELECT ?, id FROM member WHERE household_id = ? AND id = ?
 	`, email, householdID, memberID)
 	if err != nil {
+		if isDuplicateEmail(err) {
+			return fmt.Errorf("%w: %q", ErrEmailAlreadyLinked, email)
+		}
 		return fmt.Errorf("%w: link email: %v", ErrInternal, err)
 	}
 	rowsAffected, err := result.RowsAffected()
@@ -195,6 +202,16 @@ func (s *Service) ResolveSession(ctx context.Context, token string) (Principal, 
 		return Principal{}, fmt.Errorf("%w: resolve session: %v", ErrInternal, err)
 	}
 	return principal, nil
+}
+
+// sqliteConstraintPrimaryKey is SQLITE_CONSTRAINT_PRIMARYKEY, the extended result code reported when
+// an insert repeats a primary key. web_identity's primary key is the email column.
+const sqliteConstraintPrimaryKey = 1555
+
+// isDuplicateEmail reports whether err is a primary-key violation on web_identity.email.
+func isDuplicateEmail(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.Code() == sqliteConstraintPrimaryKey
 }
 
 func normalizeEmail(value string) (string, error) {

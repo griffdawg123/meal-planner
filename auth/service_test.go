@@ -289,6 +289,38 @@ func TestMagicLinkAuthentication(t *testing.T) {
 	})
 }
 
+func TestLinkEmailDuplicate(t *testing.T) {
+	t.Run("returns ErrEmailAlreadyLinked for an email linked to another member", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+		insertMember(t, database, "household-1", "member-2")
+		service := auth.NewService(database)
+		if err := service.LinkEmail(context.Background(), "household-1", "member-1", "person@example.com"); err != nil {
+			t.Fatalf("first link: %v", err)
+		}
+
+		err := service.LinkEmail(context.Background(), "household-1", "member-2", " Person@Example.com ")
+		if !errors.Is(err, auth.ErrEmailAlreadyLinked) {
+			t.Fatalf("link error: got %v, want ErrEmailAlreadyLinked", err)
+		}
+		if errors.Is(err, auth.ErrInternal) {
+			t.Fatalf("link error %v must not be ErrInternal", err)
+		}
+	})
+
+	t.Run("still links distinct emails to distinct members", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+		insertMember(t, database, "household-1", "member-2")
+		service := auth.NewService(database)
+		for member, email := range map[string]string{"member-1": "a@example.com", "member-2": "b@example.com"} {
+			if err := service.LinkEmail(context.Background(), "household-1", member, email); err != nil {
+				t.Fatalf("link %s: %v", member, err)
+			}
+		}
+	})
+}
+
 func newLinkedService(t *testing.T) (*auth.Service, *sql.DB, string) {
 	t.Helper()
 
