@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net/mail"
 	"strings"
 	"time"
@@ -134,8 +135,10 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 	now := time.Now().UTC()
 	expiresAt := time.Unix(now.Add(sessionLifetime).Unix(), 0).UTC()
 
+	// Pruning is housekeeping: a failure must not fail a login that is otherwise valid (or turn
+	// the correct ErrInvalidMagicLink into ErrInternal), so it is logged and ignored.
 	if err := s.pruneExpired(ctx, now); err != nil {
-		return Session{}, err
+		log.Printf("auth: %v", err)
 	}
 
 	tx, err := s.database.BeginTx(ctx, nil)
@@ -171,7 +174,8 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 }
 
 // pruneExpired deletes magic links that were used or have expired and sessions that have expired,
-// so those tables do not grow without bound. It runs opportunistically on each verification.
+// so those tables do not grow without bound. It runs opportunistically on each verification;
+// callers treat its failure as non-fatal.
 func (s *Service) pruneExpired(ctx context.Context, now time.Time) error {
 	if _, err := s.database.ExecContext(ctx, `
 		DELETE FROM magic_link WHERE used_at IS NOT NULL OR expires_at <= ?
