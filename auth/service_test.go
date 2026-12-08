@@ -1,9 +1,13 @@
 package auth_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"log"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/griffdawg123/meal-planner/auth"
@@ -302,42 +306,95 @@ func TestMagicLinkAuthentication(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores a pruning failure during verification", func(t *testing.T) {
-		auth.SetShouldPrune(t, func() bool { return true })
-		service, database, firstToken := newLinkedService(t)
-		if _, err := service.VerifyMagicLink(context.Background(), firstToken); err != nil {
-			t.Fatalf("verify first magic link: %v", err)
+	t.Run("ignores a pruning failure during verification and still attempts every prune", func(t *testing.T) {
+		tests := []struct {
+			name          string
+			blocked       []string
+			wantLinkRows  int
+			wantSessRows  int
+			wantLogParts  []string
+			wantNotLogged []string
+		}{
+			{"magic_link delete fails", []string{"magic_link"}, 2, 0, []string{"prune magic links"}, []string{"prune sessions"}},
+			{"web_session delete fails", []string{"web_session"}, 1, 1, []string{"prune sessions"}, []string{"prune magic links"}},
+			{"both deletes fail", []string{"magic_link", "web_session"}, 2, 1, []string{"prune magic links", "prune sessions"}, nil},
 		}
-		validToken, err := service.RequestMagicLink(context.Background(), "person@example.com")
-		if err != nil {
-			t.Fatalf("request magic link: %v", err)
-		}
-		if _, err := database.Exec(`UPDATE web_session SET created_at = -1, expires_at = 0`); err != nil {
-			t.Fatalf("expire session: %v", err)
-		}
-		// The used link and expired session now exist, so both prune DELETEs have rows to remove;
-		// make each of them fail.
-		for _, table := range []string{"magic_link", "web_session"} {
-			if _, err := database.Exec(`
-				CREATE TRIGGER block_` + table + `_delete BEFORE DELETE ON ` + table + `
-				BEGIN SELECT RAISE(ABORT, 'delete blocked'); END
-			`); err != nil {
-				t.Fatalf("create %s delete trigger: %v", table, err)
-			}
-		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				auth.SetShouldPrune(t, func() bool { return true })
+				service, database, firstToken := newLinkedService(t)
+				if _, err := service.VerifyMagicLink(context.Background(), firstToken); err != nil {
+					t.Fatalf("verify first magic link: %v", err)
+				}
+				validToken, err := service.RequestMagicLink(context.Background(), "person@example.com")
+				if err != nil {
+					t.Fatalf("request magic link: %v", err)
+				}
+				if _, err := database.Exec(`UPDATE web_session SET created_at = -1, expires_at = 0`); err != nil {
+					t.Fatalf("expire session: %v", err)
+				}
+				// The used link and expired session exist, so both prune DELETEs have rows to remove.
+				for _, table := range tt.blocked {
+					if _, err := database.Exec(`
+						CREATE TRIGGER block_` + table + `_delete BEFORE DELETE ON ` + table + `
+						BEGIN SELECT RAISE(ABORT, 'delete blocked'); END
+					`); err != nil {
+						t.Fatalf("create %s delete trigger: %v", table, err)
+					}
+				}
+				var logs bytes.Buffer
+				log.SetOutput(&logs)
+				t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-		if _, err := service.VerifyMagicLink(context.Background(), "not-a-real-token"); !errors.Is(err, auth.ErrInvalidMagicLink) {
-			t.Fatalf("invalid link error: got %v, want ErrInvalidMagicLink", err)
+				if _, err := service.VerifyMagicLink(context.Background(), "not-a-real-token"); !errors.Is(err, auth.ErrInvalidMagicLink) {
+					t.Fatalf("invalid link error: got %v, want ErrInvalidMagicLink", err)
+				}
+				// Rows are still present exactly where a DELETE was blocked, and gone where it was not.
+				if got := countRows(t, database, "magic_link"); got != tt.wantLinkRows {
+					t.Errorf("magic_link rows: got %d, want %d", got, tt.wantLinkRows)
+				}
+				if got := countRows(t, database, "web_session"); got != tt.wantSessRows {
+					t.Errorf("web_session rows: got %d, want %d", got, tt.wantSessRows)
+				}
+				for _, part := range tt.wantLogParts {
+					if !strings.Contains(logs.String(), part) {
+						t.Errorf("log %q missing %q", logs.String(), part)
+					}
+				}
+				for _, part := range tt.wantNotLogged {
+					if strings.Contains(logs.String(), part) {
+						t.Errorf("log %q unexpectedly contains %q", logs.String(), part)
+					}
+				}
+
+				if _, err := service.VerifyMagicLink(context.Background(), firstToken); !errors.Is(err, auth.ErrInvalidMagicLink) {
+					t.Fatalf("used link error: got %v, want ErrInvalidMagicLink", err)
+				}
+				session, err := service.VerifyMagicLink(context.Background(), validToken)
+				if err != nil {
+					t.Fatalf("verify valid link despite prune failure: %v", err)
+				}
+				if _, err := service.ResolveSession(context.Background(), session.Token); err != nil {
+					t.Fatalf("resolve new session: %v", err)
+				}
+			})
 		}
-		if _, err := service.VerifyMagicLink(context.Background(), firstToken); !errors.Is(err, auth.ErrInvalidMagicLink) {
-			t.Fatalf("used link error: got %v, want ErrInvalidMagicLink", err)
+	})
+
+	t.Run("does not log a pruning failure caused by a cancelled context", func(t *testing.T) {
+		auth.SetShouldPrune(t, func() bool { return true })
+		service, _, token := newLinkedService(t)
+		var logs bytes.Buffer
+		log.SetOutput(&logs)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := service.VerifyMagicLink(ctx, token); !errors.Is(err, auth.ErrInternal) {
+			t.Fatalf("cancelled verify error: got %v, want ErrInternal", err)
 		}
-		session, err := service.VerifyMagicLink(context.Background(), validToken)
-		if err != nil {
-			t.Fatalf("verify valid link despite prune failure: %v", err)
-		}
-		if _, err := service.ResolveSession(context.Background(), session.Token); err != nil {
-			t.Fatalf("resolve new session: %v", err)
+		if logs.Len() != 0 {
+			t.Errorf("unexpected log output: %q", logs.String())
 		}
 	})
 
