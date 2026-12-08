@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	mathrand "math/rand/v2"
 	"net/mail"
 	"strings"
 	"time"
@@ -22,6 +23,18 @@ const (
 	magicLinkLifetime = 15 * time.Minute
 	sessionLifetime   = 30 * 24 * time.Hour
 )
+
+// pruneOneIn is the inverse of the probability that a VerifyMagicLink call prunes expired rows.
+//
+// Pruning takes the database write lock (the pool has a single connection), and VerifyMagicLink
+// is reachable with arbitrary tokens, so pruning on every call would let a flood of junk tokens
+// force a write per request. Running it on roughly 1 in pruneOneIn calls cuts that cost by the same
+// factor while still bounding table growth: stale rows are removed after about pruneOneIn
+// verifications, and they are already unusable (expired or used), so late removal is harmless.
+const pruneOneIn = 32
+
+// shouldPrune decides whether this call prunes. It is a variable so tests can make it deterministic.
+var shouldPrune = func() bool { return mathrand.IntN(pruneOneIn) == 0 }
 
 var (
 	// ErrInvalidInput identifies malformed input that callers can safely report.
@@ -135,10 +148,13 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 	now := time.Now().UTC()
 	expiresAt := time.Unix(now.Add(sessionLifetime).Unix(), 0).UTC()
 
-	// Pruning is housekeeping: a failure must not fail a login that is otherwise valid (or turn
-	// the correct ErrInvalidMagicLink into ErrInternal), so it is logged and ignored.
-	if err := s.pruneExpired(ctx, now); err != nil {
-		log.Printf("auth: %v", err)
+	// Pruning is housekeeping, so it runs only on a sample of calls (see pruneOneIn). A failure
+	// must not fail a login that is otherwise valid (or turn the correct ErrInvalidMagicLink into
+	// ErrInternal), so it is logged and ignored.
+	if shouldPrune() {
+		if err := s.pruneExpired(ctx, now); err != nil {
+			log.Printf("auth: %v", err)
+		}
 	}
 
 	tx, err := s.database.BeginTx(ctx, nil)
@@ -174,7 +190,7 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 }
 
 // pruneExpired deletes magic links that were used or have expired and sessions that have expired,
-// so those tables do not grow without bound. It runs opportunistically on each verification;
+// so those tables do not grow without bound. It runs opportunistically on a sample of verifications (see pruneOneIn);
 // callers treat its failure as non-fatal.
 func (s *Service) pruneExpired(ctx context.Context, now time.Time) error {
 	if _, err := s.database.ExecContext(ctx, `
