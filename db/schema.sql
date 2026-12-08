@@ -131,6 +131,15 @@ CREATE TABLE IF NOT EXISTS magic_link (
 CREATE INDEX IF NOT EXISTS magic_link_member
     ON magic_link (member_id);
 
+-- The periodic prune deletes expired links and used links with separate
+-- statements (SQLite cannot serve the OR of the two with one index); these two
+-- indexes let each find its rows without scanning the table.
+CREATE INDEX IF NOT EXISTS magic_link_expires_at
+    ON magic_link (expires_at);
+
+CREATE INDEX IF NOT EXISTS magic_link_used
+    ON magic_link (used_at) WHERE used_at IS NOT NULL;
+
 -- Lifecycle rules live in a view and triggers rather than CHECK constraints
 -- because CREATE TABLE IF NOT EXISTS cannot add constraints to an existing
 -- table, whereas these are installed on existing databases as well.
@@ -205,6 +214,10 @@ CREATE TABLE IF NOT EXISTS web_session (
 
 CREATE INDEX IF NOT EXISTS web_session_member
     ON web_session (member_id);
+
+-- Lets the periodic prune DELETE find expired rows without scanning the table.
+CREATE INDEX IF NOT EXISTS web_session_expires_at
+    ON web_session (expires_at);
 
 -- Telegram identities are linked by a member first issuing a one-time code
 -- from an authenticated interface and then sending it to the bot. These are

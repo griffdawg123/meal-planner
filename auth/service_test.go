@@ -274,6 +274,8 @@ func TestMagicLinkAuthentication(t *testing.T) {
 	})
 
 	t.Run("skips pruning on verifications the sampling check declines", func(t *testing.T) {
+		pruneEnabled := false
+		auth.SetShouldPrune(t, func() bool { return pruneEnabled })
 		service, database, firstToken := newLinkedService(t)
 		if _, err := service.VerifyMagicLink(context.Background(), firstToken); err != nil {
 			t.Fatalf("verify first magic link: %v", err)
@@ -282,8 +284,6 @@ func TestMagicLinkAuthentication(t *testing.T) {
 			t.Fatalf("expire session: %v", err)
 		}
 
-		skip := true
-		auth.SetShouldPrune(t, func() bool { return !skip })
 		if _, err := service.VerifyMagicLink(context.Background(), "not-a-real-token"); !errors.Is(err, auth.ErrInvalidMagicLink) {
 			t.Fatalf("invalid link error: got %v, want ErrInvalidMagicLink", err)
 		}
@@ -294,7 +294,7 @@ func TestMagicLinkAuthentication(t *testing.T) {
 			t.Errorf("magic_link rows after skipped prune: got %d, want 1 (used row survives)", got)
 		}
 
-		skip = false
+		pruneEnabled = true
 		if _, err := service.VerifyMagicLink(context.Background(), "not-a-real-token"); !errors.Is(err, auth.ErrInvalidMagicLink) {
 			t.Fatalf("invalid link error: got %v, want ErrInvalidMagicLink", err)
 		}
@@ -303,6 +303,60 @@ func TestMagicLinkAuthentication(t *testing.T) {
 		}
 		if got := countRows(t, database, "magic_link"); got != 0 {
 			t.Errorf("magic_link rows after prune: got %d, want 0", got)
+		}
+	})
+
+	t.Run("prunes on magic-link requests when the sampling check allows it", func(t *testing.T) {
+		pruneEnabled := false
+		auth.SetShouldPrune(t, func() bool { return pruneEnabled })
+		service, database, _ := newLinkedService(t)
+		if _, err := database.Exec(`UPDATE magic_link SET created_at = -1, expires_at = 0`); err != nil {
+			t.Fatalf("expire magic link: %v", err)
+		}
+
+		if _, err := service.RequestMagicLink(context.Background(), "person@example.com"); err != nil {
+			t.Fatalf("request magic link: %v", err)
+		}
+		if got := countRows(t, database, "magic_link"); got != 2 {
+			t.Errorf("magic_link rows after skipped prune: got %d, want 2 (expired row survives)", got)
+		}
+
+		pruneEnabled = true
+		if _, err := service.RequestMagicLink(context.Background(), "person@example.com"); err != nil {
+			t.Fatalf("request magic link: %v", err)
+		}
+		if got := countRows(t, database, "magic_link"); got != 2 {
+			t.Errorf("magic_link rows after prune: got %d, want 2 (expired row removed, two live remain)", got)
+		}
+	})
+
+	t.Run("keeps unexpired magic links and sessions when pruning runs", func(t *testing.T) {
+		auth.SetShouldPrune(t, func() bool { return true })
+		service, database, firstToken := newLinkedService(t)
+		session, err := service.VerifyMagicLink(context.Background(), firstToken)
+		if err != nil {
+			t.Fatalf("verify first magic link: %v", err)
+		}
+		liveToken, err := service.RequestMagicLink(context.Background(), "person@example.com")
+		if err != nil {
+			t.Fatalf("request live magic link: %v", err)
+		}
+		// The first link is used (prunable); the second is unexpired and unused, as is the session.
+		if _, err := service.VerifyMagicLink(context.Background(), "not-a-real-token"); !errors.Is(err, auth.ErrInvalidMagicLink) {
+			t.Fatalf("invalid link error: got %v, want ErrInvalidMagicLink", err)
+		}
+
+		if got := countRows(t, database, "magic_link"); got != 1 {
+			t.Errorf("magic_link rows after prune: got %d, want 1 (the live link)", got)
+		}
+		if got := countRows(t, database, "web_session"); got != 1 {
+			t.Errorf("web_session rows after prune: got %d, want 1 (the live session)", got)
+		}
+		if _, err := service.ResolveSession(context.Background(), session.Token); err != nil {
+			t.Errorf("resolve live session after prune: got %v, want nil", err)
+		}
+		if _, err := service.VerifyMagicLink(context.Background(), liveToken); err != nil {
+			t.Errorf("verify live link after prune: got %v, want nil", err)
 		}
 	})
 
@@ -321,7 +375,9 @@ func TestMagicLinkAuthentication(t *testing.T) {
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				auth.SetShouldPrune(t, func() bool { return true })
+				// Setup requests also sample the prune seam, so keep it off until the rows are staged.
+				pruneEnabled := false
+				auth.SetShouldPrune(t, func() bool { return pruneEnabled })
 				service, database, firstToken := newLinkedService(t)
 				if _, err := service.VerifyMagicLink(context.Background(), firstToken); err != nil {
 					t.Fatalf("verify first magic link: %v", err)
@@ -346,6 +402,7 @@ func TestMagicLinkAuthentication(t *testing.T) {
 				log.SetOutput(&logs)
 				t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
+				pruneEnabled = true
 				if _, err := service.VerifyMagicLink(context.Background(), "not-a-real-token"); !errors.Is(err, auth.ErrInvalidMagicLink) {
 					t.Fatalf("invalid link error: got %v, want ErrInvalidMagicLink", err)
 				}
@@ -558,4 +615,33 @@ func countRows(t *testing.T, database *sql.DB, table string) int {
 		t.Fatalf("count %s rows: %v", table, err)
 	}
 	return count
+}
+
+func TestPruneStatementsUseIndexes(t *testing.T) {
+	database := newTestDatabase(t)
+
+	for index, stmt := range auth.PruneStatements() {
+		args := make([]any, stmt.Params)
+		for i := range args {
+			args[i] = 0
+		}
+		rows, err := database.Query(`EXPLAIN QUERY PLAN `+stmt.SQL, args...)
+		if err != nil {
+			t.Fatalf("explain %q: %v", stmt.SQL, err)
+		}
+		var plan string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan plan: %v", err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if !strings.Contains(plan, index) {
+			t.Errorf("%q does not use %s: %s", stmt.SQL, index, plan)
+		}
+	}
 }
