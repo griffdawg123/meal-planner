@@ -10,6 +10,17 @@ import (
 // SaveDraftDinners stores dinners as the household's draft dinner for their nights, replacing any
 // dinner already stored for the same night. Either every dinner is stored or none is.
 func (s *Service) SaveDraftDinners(ctx context.Context, householdID string, dinners ...DraftDinner) error {
+	return s.saveDraftDinners(ctx, householdID, false, dinners)
+}
+
+// ReplaceDraftDinners makes dinners the household's entire draft: every draft dinner already stored
+// for the household is removed, including those for nights not in dinners, and dinners are stored in
+// their place. Either the whole replacement happens or nothing changes.
+func (s *Service) ReplaceDraftDinners(ctx context.Context, householdID string, dinners ...DraftDinner) error {
+	return s.saveDraftDinners(ctx, householdID, true, dinners)
+}
+
+func (s *Service) saveDraftDinners(ctx context.Context, householdID string, replace bool, dinners []DraftDinner) error {
 	for _, dinner := range dinners {
 		if err := validateNight(dinner.Night); err != nil {
 			return err
@@ -27,6 +38,11 @@ func (s *Service) SaveDraftDinners(ctx context.Context, householdID string, dinn
 
 	if err := requireHousehold(ctx, tx, householdID); err != nil {
 		return err
+	}
+	if replace {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM draft_dinner WHERE household_id = ?`, householdID); err != nil {
+			return fmt.Errorf("%w: clear draft dinners: %v", ErrInternal, err)
+		}
 	}
 	for _, dinner := range dinners {
 		if _, err := tx.ExecContext(ctx, `

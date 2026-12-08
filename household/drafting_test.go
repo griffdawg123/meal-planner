@@ -61,6 +61,65 @@ func TestPlannerCreateDraftPlan(t *testing.T) {
 		}
 	})
 
+	t.Run("replaces dinners left over from an earlier, larger draft", func(t *testing.T) {
+		service := household.NewService(newTestDatabase(t))
+		created, err := service.CreateHousehold(context.Background(), "Household", "Australia/Sydney", "Founder")
+		if err != nil {
+			t.Fatalf("create household: %v", err)
+		}
+		planner := household.NewPlanner(service, &household.DraftPlanEvents{})
+		week := []string{"2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08", "2026-10-09", "2026-10-10", "2026-10-11"}
+		if _, err := planner.CreateDraftPlan(context.Background(), created.ID, week, candidates[1:], nil); err != nil {
+			t.Fatalf("create first draft plan: %v", err)
+		}
+
+		if _, err := planner.CreateDraftPlan(context.Background(), created.ID, []string{"2026-10-12", "2026-10-13", "2026-10-07"}, candidates[:1], nil); err != nil {
+			t.Fatalf("create second draft plan: %v", err)
+		}
+
+		stored, err := service.DraftDinners(context.Background(), created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		satay := func(night string) household.DraftDinner {
+			return household.DraftDinner{Night: night, Title: "Satay chicken", Description: "Chicken skewers with peanut sauce."}
+		}
+		want := []household.DraftDinner{satay("2026-10-07"), satay("2026-10-12"), satay("2026-10-13")}
+		if !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
+		}
+	})
+
+	t.Run("keeps other households' drafts", func(t *testing.T) {
+		service := household.NewService(newTestDatabase(t))
+		first, err := service.CreateHousehold(context.Background(), "First", "Australia/Sydney", "Founder")
+		if err != nil {
+			t.Fatalf("create household: %v", err)
+		}
+		second, err := service.CreateHousehold(context.Background(), "Second", "Australia/Sydney", "Founder")
+		if err != nil {
+			t.Fatalf("create household: %v", err)
+		}
+		planner := household.NewPlanner(service, &household.DraftPlanEvents{})
+		for _, id := range []string{first.ID, second.ID} {
+			if _, err := planner.CreateDraftPlan(context.Background(), id, []string{"2026-10-05", "2026-10-06"}, candidates[1:], nil); err != nil {
+				t.Fatalf("create draft plan: %v", err)
+			}
+		}
+
+		if _, err := planner.CreateDraftPlan(context.Background(), first.ID, []string{"2026-10-12"}, candidates[1:], nil); err != nil {
+			t.Fatalf("create second draft plan: %v", err)
+		}
+
+		stored, err := service.DraftDinners(context.Background(), second.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if len(stored) != 2 {
+			t.Errorf("other household's dinners: got %+v, want its 2 original nights", stored)
+		}
+	})
+
 	t.Run("publishes nothing when no draft can be planned", func(t *testing.T) {
 		service := household.NewService(newTestDatabase(t))
 		created, err := service.CreateHousehold(context.Background(), "Household", "Australia/Sydney", "Founder")

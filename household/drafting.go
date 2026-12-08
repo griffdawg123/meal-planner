@@ -32,7 +32,7 @@ func (p *Planner) DraftDinnerRevisedEvents() *DraftDinnerRevisedEvents {
 }
 
 // CreateDraftPlan resolves the household's preferences for each night, chooses a dinner per night as
-// PlanDinners does, stores each dinner as the household's draft dinner for its night, and publishes
+// PlanDinners does, replaces the household's stored draft dinners with exactly this draft's dinners, and publishes
 // the draft to every subscriber. Nothing is stored or published if a draft cannot be planned. If a subscriber fails, the draft is still returned along with the failure.
 func (p *Planner) CreateDraftPlan(ctx context.Context, householdID string, nights []string, candidates, recent []Meal) ([]Meal, error) {
 	preferences := make([]NightPreferences, 0, len(nights))
@@ -52,7 +52,7 @@ func (p *Planner) CreateDraftPlan(ctx context.Context, householdID string, night
 	for i, dinner := range dinners {
 		event.Dinners = append(event.Dinners, DraftDinner{Night: nights[i], Title: dinner.Title, Description: dinner.Description})
 	}
-	if err := p.households.SaveDraftDinners(ctx, householdID, event.Dinners...); err != nil {
+	if err := p.households.ReplaceDraftDinners(ctx, householdID, event.Dinners...); err != nil {
 		return nil, err
 	}
 	if err := p.events.Publish(ctx, event); err != nil {
