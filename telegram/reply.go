@@ -23,6 +23,7 @@ var errorReplies = []struct {
 	{auth.ErrMemberNotFound, "I couldn't find that person in your household."},
 	{household.ErrPreferenceNotFound, "I couldn't find that preference in your household."},
 	{household.ErrHouseholdNotFound, "I couldn't find your household."},
+	{household.ErrNightNotDrafted, "That night isn't part of your current draft plan, so nothing was changed."},
 	{household.ErrInvalidInput, "Some details were missing or not valid, so nothing was changed."},
 	{auth.ErrInvalidInput, "Some details were missing or not valid, so nothing was changed."},
 }

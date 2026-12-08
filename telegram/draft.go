@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"github.com/griffdawg123/meal-planner/household"
 )
 
 // ParseMode is the Telegram Bot API parse_mode that messages from this package must be sent with.
@@ -57,6 +59,14 @@ func FormatDinnerRevision(dinner DraftDinner) (string, error) {
 		return "", fmt.Errorf("%w: %d UTF-16 code units, limit %d", ErrMessageTooLong, length, MaxMessageLength)
 	}
 	return fmt.Sprintf("<b>%s%s</b>\n%s", heading, html.EscapeString(title), html.EscapeString(description)), nil
+}
+
+// ValidateDinnerRevision reports whether FormatDinnerRevision could format dinner, returning the same
+// error it would. It lets the planner reject a revision before storing it, so what is stored never
+// disagrees with what can be published.
+func ValidateDinnerRevision(dinner household.DraftDinner) error {
+	_, err := FormatDinnerRevision(DraftDinner(dinner))
+	return err
 }
 
 // validateDinner parses a dinner's night and trims its title and description, requiring all three.

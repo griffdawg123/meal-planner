@@ -109,9 +109,34 @@ func TestTelegramBlockedMutations(t *testing.T) {
 		return application, sender, created, other
 	}
 
+	t.Run("a dinner the Telegram formatter would reject is not stored, so the member is told it was not changed", func(t *testing.T) {
+		application, sender, created, _ := newLinkedHousehold(t)
+		original := household.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: "Noodles."}
+		if err := application.Households.ReplaceDraftDinners(context.Background(), created.ID, original); err != nil {
+			t.Fatalf("seed draft: %v", err)
+		}
+
+		err := application.Commands.ReplaceDinner(context.Background(), 1001, "2026-10-05", household.Meal{Title: "Soup"})
+		if !errors.Is(err, household.ErrInvalidInput) {
+			t.Errorf("replace dinner: got %v, want it to wrap %v", err, household.ErrInvalidInput)
+		}
+		stored, _ := application.Households.DraftDinners(context.Background(), created.ID)
+		if want := []household.DraftDinner{original}; !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
+		}
+		for _, message := range sender.sent {
+			if message.ChatID != 1001 || message.Text != telegram.ErrorReply(household.ErrInvalidInput) {
+				t.Errorf("sent message: got %+v, want only the invalid-input reply to 1001", message)
+			}
+		}
+	})
+
 	t.Run("a dinner that breaks a present member's allergy is never sent to the household and the member is told why", func(t *testing.T) {
-		application, sender, _, _ := newLinkedHousehold(t)
+		application, sender, created, _ := newLinkedHousehold(t)
 		satay := household.Meal{Title: "Satay chicken", Description: "Chicken skewers with peanut sauce.", Conflicts: []string{"peanuts"}}
+		if err := application.Households.ReplaceDraftDinners(context.Background(), created.ID, household.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: "Noodles."}); err != nil {
+			t.Fatalf("seed draft: %v", err)
+		}
 
 		err := application.Commands.ReplaceDinner(context.Background(), 1001, "2026-10-05", satay)
 		if !errors.Is(err, household.ErrHardConstraint) {

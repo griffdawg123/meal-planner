@@ -29,6 +29,7 @@ func New(database *sql.DB, sender telegram.Sender) *App {
 	notifier.Subscribe(events)
 	planner := household.NewPlanner(households, events)
 	notifier.SubscribeRevisions(planner.DraftDinnerRevisedEvents())
+	planner.ValidateRevisionsWith(telegram.ValidateDinnerRevision)
 	return &App{
 		Households:      households,
 		Auth:            authentication,
