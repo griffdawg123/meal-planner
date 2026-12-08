@@ -79,6 +79,29 @@ func TestMagicLinkAuthentication(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects a magic link created after the verification time", func(t *testing.T) {
+		service, database, token := newLinkedService(t)
+
+		// Simulates the clock stepping backwards after the link was requested.
+		if _, err := database.Exec(`UPDATE magic_link SET created_at = unixepoch() + 3600, expires_at = unixepoch() + 7200`); err != nil {
+			t.Fatalf("future-date magic link: %v", err)
+		}
+		if _, err := service.VerifyMagicLink(context.Background(), token); !errors.Is(err, auth.ErrInvalidMagicLink) {
+			t.Fatalf("verification error: got %v, want ErrInvalidMagicLink", err)
+		}
+
+		if got := countRows(t, database, "web_session"); got != 0 {
+			t.Errorf("web sessions: got %d, want 0", got)
+		}
+		var usedAt sql.NullInt64
+		if err := database.QueryRow(`SELECT used_at FROM magic_link`).Scan(&usedAt); err != nil {
+			t.Fatalf("read used_at: %v", err)
+		}
+		if usedAt.Valid {
+			t.Errorf("used_at: got %d, want NULL", usedAt.Int64)
+		}
+	})
+
 	t.Run("rejects a magic link at the instant it expires", func(t *testing.T) {
 		service, database, token := newLinkedService(t)
 
