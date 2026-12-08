@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/griffdawg123/meal-planner/household"
@@ -193,11 +194,25 @@ func TestPlannerReviseDinner(t *testing.T) {
 			return nil
 		})
 		planner := household.NewPlanner(service, &events)
+		// Rejects what a formatter would: no description, or one that is too long.
+		planner.ValidateRevisionsWith(func(dinner household.DraftDinner) error {
+			if strings.TrimSpace(dinner.Description) == "" {
+				return errors.New("no description")
+			}
+			if len(dinner.Description) > 200 {
+				return errors.New("description too long")
+			}
+			return nil
+		})
 		revisions := &[]household.DraftDinnerRevised{}
 		planner.DraftDinnerRevisedEvents().Subscribe(func(_ context.Context, event household.DraftDinnerRevised) error {
 			*revisions = append(*revisions, event)
 			return nil
 		})
+		// The original draft has one dinner, on 2026-10-05, for the revisions below to replace.
+		if err := service.ReplaceDraftDinners(context.Background(), created.ID, household.DraftDinner{Night: "2026-10-05", Title: "Original", Description: "The first draft."}); err != nil {
+			t.Fatalf("seed draft: %v", err)
+		}
 		return service, created, planner, revisions, drafts
 	}
 
@@ -246,6 +261,52 @@ func TestPlannerReviseDinner(t *testing.T) {
 		}
 		if !reflect.DeepEqual(stored, want) {
 			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
+		}
+	})
+
+	t.Run("rejects a night that is not in the current draft, storing and publishing nothing", func(t *testing.T) {
+		service, created, planner, revisions, drafts := newAllergicHousehold(t)
+
+		err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-09", padThai)
+		if !errors.Is(err, household.ErrNightNotDrafted) {
+			t.Errorf("revise dinner: got %v, want it to wrap %v", err, household.ErrNightNotDrafted)
+		}
+		if len(*revisions) != 0 || len(*drafts) != 0 {
+			t.Errorf("published: got revisions %+v and drafts %+v, want none", *revisions, *drafts)
+		}
+		stored, err := service.DraftDinners(context.Background(), created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if want := []household.DraftDinner{{Night: "2026-10-05", Title: "Original", Description: "The first draft."}}; !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
+		}
+	})
+
+	t.Run("rejects a dinner the formatter could not publish before storing it", func(t *testing.T) {
+		cases := map[string]household.Meal{
+			"empty description":     {Title: "Pad thai", Description: "  "},
+			"oversized description": {Title: "Pad thai", Description: strings.Repeat("x", 201)},
+		}
+		for name, meal := range cases {
+			t.Run(name, func(t *testing.T) {
+				service, created, planner, revisions, drafts := newAllergicHousehold(t)
+
+				err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", meal)
+				if !errors.Is(err, household.ErrInvalidInput) {
+					t.Errorf("revise dinner: got %v, want it to wrap %v", err, household.ErrInvalidInput)
+				}
+				if len(*revisions) != 0 || len(*drafts) != 0 {
+					t.Errorf("published: got revisions %+v and drafts %+v, want none", *revisions, *drafts)
+				}
+				stored, err := service.DraftDinners(context.Background(), created.ID)
+				if err != nil {
+					t.Fatalf("read draft dinners: %v", err)
+				}
+				if want := []household.DraftDinner{{Night: "2026-10-05", Title: "Original", Description: "The first draft."}}; !reflect.DeepEqual(stored, want) {
+					t.Errorf("stored dinners: got %+v, want the original kept %+v", stored, want)
+				}
+			})
 		}
 	})
 

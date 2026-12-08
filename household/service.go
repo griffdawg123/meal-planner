@@ -31,6 +31,9 @@ var (
 	// ErrHardConstraint identifies a change rejected because it would break a hard constraint, such
 	// as an allergy or diet. Nothing is changed.
 	ErrHardConstraint = errors.New("blocked by household hard constraint")
+	// ErrNightNotDrafted identifies a revision of a night that is not in the household's current
+	// draft. Nothing is changed.
+	ErrNightNotDrafted = errors.New("night is not in the household's draft")
 )
 
 // Service provides household operations backed by a database.

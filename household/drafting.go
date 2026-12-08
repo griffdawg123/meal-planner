@@ -13,6 +13,8 @@ type Planner struct {
 
 	confirmations *PlanConfirmedEvents
 	revisions     *DraftDinnerRevisedEvents
+
+	revisionValidator func(DraftDinner) error
 }
 
 // NewPlanner returns a planner that resolves preferences through households and publishes each draft
@@ -29,6 +31,14 @@ func (p *Planner) PlanConfirmedEvents() *PlanConfirmedEvents {
 // DraftDinnerRevisedEvents returns the events ReviseDinner publishes to, for subscribing to revisions.
 func (p *Planner) DraftDinnerRevisedEvents() *DraftDinnerRevisedEvents {
 	return p.revisions
+}
+
+// ValidateRevisionsWith sets a check that every revised dinner must pass before ReviseDinner stores it,
+// so a revision that a subscriber could not publish is rejected rather than stored and then reported
+// as a failure. An error from validate is returned from ReviseDinner wrapped in ErrInvalidInput. The
+// telegram package's ValidateDinnerRevision applies the rules its message formatter enforces.
+func (p *Planner) ValidateRevisionsWith(validate func(DraftDinner) error) {
+	p.revisionValidator = validate
 }
 
 // CreateDraftPlan resolves the household's preferences for each night, chooses a dinner per night as
@@ -64,9 +74,26 @@ func (p *Planner) CreateDraftPlan(ctx context.Context, householdID string, night
 // ReviseDinner replaces one night's dinner with meal, as when a member asks for a different dinner.
 // The household's preferences for that night are resolved first, and a meal that breaks any hard
 // constraint of a member present that night yields ErrHardConstraint with nothing stored or
-// published. Otherwise the household's stored dinner for the night is replaced and the revision is
-// published to every subscriber of DraftDinnerRevisedEvents.
+// published. A night that is not in the household's current draft yields ErrNightNotDrafted, and a
+// dinner that fails the validator set by ValidateRevisionsWith yields ErrInvalidInput, again with
+// nothing stored or published. Otherwise the household's stored dinner for the night is replaced and
+// the revision is published to every subscriber of DraftDinnerRevisedEvents.
 func (p *Planner) ReviseDinner(ctx context.Context, householdID, night string, meal Meal) error {
+	drafted, err := p.households.DraftDinners(ctx, householdID)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, existing := range drafted {
+		if existing.Night == night {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("%w: %s", ErrNightNotDrafted, night)
+	}
+
 	preferences, err := p.households.NightPreferences(ctx, householdID, night)
 	if err != nil {
 		return err
@@ -76,6 +103,11 @@ func (p *Planner) ReviseDinner(ctx context.Context, householdID, night string, m
 	}
 
 	dinner := DraftDinner{Night: night, Title: meal.Title, Description: meal.Description}
+	if p.revisionValidator != nil {
+		if err := p.revisionValidator(dinner); err != nil {
+			return fmt.Errorf("%w: revised dinner on %s: %w", ErrInvalidInput, night, err)
+		}
+	}
 	if err := p.households.SaveDraftDinners(ctx, householdID, dinner); err != nil {
 		return err
 	}
