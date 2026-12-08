@@ -24,13 +24,17 @@ const (
 	sessionLifetime   = 30 * 24 * time.Hour
 )
 
-// pruneOneIn is the inverse of the probability that a VerifyMagicLink call prunes expired rows.
+// pruneOneIn is the inverse of the probability that a RequestMagicLink or VerifyMagicLink call
+// prunes expired rows.
 //
-// Pruning takes the database write lock (the pool has a single connection), and VerifyMagicLink
-// is reachable with arbitrary tokens, so pruning on every call would let a flood of junk tokens
-// force a write per request. Running it on roughly 1 in pruneOneIn calls cuts that cost by the same
-// factor while still bounding table growth: stale rows are removed after about pruneOneIn
-// verifications, and they are already unusable (expired or used), so late removal is harmless.
+// Pruning takes the database write lock (the pool has a single connection), and both calls are
+// reachable with arbitrary input (junk tokens, repeated requests), so pruning on every call would
+// let a flood of requests force an extra write per request. Running it on roughly 1 in pruneOneIn
+// calls cuts that cost by the same factor. Table growth is bounded only in expectation, not in the
+// worst case: stale rows are removed after about pruneOneIn calls on average, but any given call
+// is independent, so for a low-traffic household a stale row can linger for a long time. That is
+// harmless, because such rows are already unusable (expired or used) and are rejected by the
+// lookups regardless of whether they have been deleted.
 const pruneOneIn = 32
 
 // shouldPrune decides whether this call prunes. It is a variable so tests can make it deterministic.
@@ -119,6 +123,7 @@ func (s *Service) RequestMagicLink(ctx context.Context, email string) (string, e
 		return "", fmt.Errorf("%w: create magic-link token: %v", ErrInternal, err)
 	}
 	now := time.Now().UTC()
+	s.maybePruneExpired(ctx, now)
 	result, err := s.database.ExecContext(ctx, `
 		INSERT INTO magic_link (token_hash, member_id, created_at, expires_at)
 		SELECT ?, member_id, ?, ? FROM web_identity WHERE email = ?
@@ -148,18 +153,7 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 	now := time.Now().UTC()
 	expiresAt := time.Unix(now.Add(sessionLifetime).Unix(), 0).UTC()
 
-	// Pruning is housekeeping, so it runs only on a sample of calls (see pruneOneIn). A failure
-	// must not fail a login that is otherwise valid (or turn the correct ErrInvalidMagicLink into
-	// ErrInternal), so it is logged and ignored.
-	if shouldPrune() {
-		if err := s.pruneExpired(ctx, now); err != nil {
-			// A cancelled context also fails BeginTx below, which reports the real outcome, so
-			// don't log the same cancellation twice.
-			if ctx.Err() == nil {
-				log.Printf("auth: %v", err)
-			}
-		}
-	}
+	s.maybePruneExpired(ctx, now)
 
 	tx, err := s.database.BeginTx(ctx, nil)
 	if err != nil {
@@ -193,8 +187,24 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 	return Session{Token: sessionToken, ExpiresAt: expiresAt}, nil
 }
 
+// maybePruneExpired prunes on a sample of calls (see pruneOneIn). Pruning is housekeeping, so a
+// failure must not fail an otherwise valid request or login (or turn the correct
+// ErrInvalidMagicLink into ErrInternal); it is logged and ignored.
+func (s *Service) maybePruneExpired(ctx context.Context, now time.Time) {
+	if !shouldPrune() {
+		return
+	}
+	if err := s.pruneExpired(ctx, now); err != nil {
+		// A cancelled context also fails the caller's next database call, which reports the real
+		// outcome, so don't log the same cancellation twice.
+		if ctx.Err() == nil {
+			log.Printf("auth: %v", err)
+		}
+	}
+}
+
 // pruneExpired deletes magic links that were used or have expired and sessions that have expired,
-// so those tables do not grow without bound. It runs opportunistically on a sample of verifications (see pruneOneIn);
+// so those tables do not grow without bound. It runs opportunistically on a sample of requests and verifications (see pruneOneIn);
 // callers treat its failure as non-fatal. Each table is pruned independently: a failure on one
 // does not skip the other, and all failures are returned joined.
 func (s *Service) pruneExpired(ctx context.Context, now time.Time) error {

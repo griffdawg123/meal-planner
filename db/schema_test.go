@@ -1048,3 +1048,45 @@ func TestMemberForeignKeyIndexes(t *testing.T) {
 		}
 	}
 }
+
+func TestExpiresAtIndexes(t *testing.T) {
+	database := newTestDatabase(t)
+
+	for _, tc := range []struct{ index, table string }{
+		{"magic_link_expires_at", "magic_link"},
+		{"web_session_expires_at", "web_session"},
+	} {
+		var table, column string
+		if err := database.QueryRow(
+			`SELECT m.tbl_name, i.name
+			FROM sqlite_master m, pragma_index_info(m.name) i
+			WHERE m.type = 'index' AND m.name = ?`, tc.index,
+		).Scan(&table, &column); err != nil {
+			t.Fatalf("read index %s: %v", tc.index, err)
+		}
+		if table != tc.table || column != "expires_at" {
+			t.Fatalf("index %s is on %s(%s), want %s(expires_at)", tc.index, table, column, tc.table)
+		}
+
+		// The prune DELETE for web_session is exactly this; magic_link also has an OR on used_at,
+		// so plan the expiry condition alone, which is the part the index can serve.
+		var plan string
+		rows, err := database.Query(`EXPLAIN QUERY PLAN DELETE FROM `+tc.table+` WHERE expires_at <= ?`, 0)
+		if err != nil {
+			t.Fatalf("explain delete from %s: %v", tc.table, err)
+		}
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan plan: %v", err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if !strings.Contains(plan, tc.index) {
+			t.Fatalf("delete from %s does not use %s: %s", tc.table, tc.index, plan)
+		}
+	}
+}
