@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -30,6 +31,8 @@ var (
 	ErrMemberNotFound = errors.New("auth member not found")
 	// ErrEmailAlreadyLinked identifies an email that is already linked to a member.
 	ErrEmailAlreadyLinked = errors.New("email already linked")
+	// ErrMemberAlreadyLinked identifies a member that already has a different email linked.
+	ErrMemberAlreadyLinked = errors.New("member already has a linked email")
 	// ErrInvalidMagicLink identifies an unknown, expired, or already-used magic link.
 	ErrInvalidMagicLink = errors.New("invalid magic link")
 	// ErrInvalidSession identifies an unknown or expired web session.
@@ -75,8 +78,8 @@ func (s *Service) LinkEmail(ctx context.Context, householdID, memberID, email st
 		SELECT ?, id FROM member WHERE household_id = ? AND id = ?
 	`, email, householdID, memberID)
 	if err != nil {
-		if isDuplicateEmail(err) {
-			return fmt.Errorf("%w: %q", ErrEmailAlreadyLinked, email)
+		if isConstraintViolation(err) {
+			return s.classifyLinkConflict(ctx, memberID, email, err)
 		}
 		return fmt.Errorf("%w: link email: %v", ErrInternal, err)
 	}
@@ -204,14 +207,42 @@ func (s *Service) ResolveSession(ctx context.Context, token string) (Principal, 
 	return principal, nil
 }
 
-// sqliteConstraintPrimaryKey is SQLITE_CONSTRAINT_PRIMARYKEY, the extended result code reported when
-// an insert repeats a primary key. web_identity's primary key is the email column.
-const sqliteConstraintPrimaryKey = 1555
-
-// isDuplicateEmail reports whether err is a primary-key violation on web_identity.email.
-func isDuplicateEmail(err error) bool {
+// isConstraintViolation reports whether err is any SQLite constraint failure (primary key, unique,
+// check, ...). The primary result code is the low byte of the extended code.
+func isConstraintViolation(err error) bool {
 	var sqliteErr *sqlite.Error
-	return errors.As(err, &sqliteErr) && sqliteErr.Code() == sqliteConstraintPrimaryKey
+	return errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_CONSTRAINT
+}
+
+// classifyLinkConflict explains a constraint failure from LinkEmail by looking at the stored link
+// rather than parsing driver messages, so it keeps working if the schema's constraints change.
+// SQLite reports only one violated constraint, so re-linking an existing pair surfaces as a
+// conflict on whichever constraint it checks first. Linking the same email to the same member
+// again is idempotent and succeeds.
+func (s *Service) classifyLinkConflict(ctx context.Context, memberID, email string, cause error) error {
+	var linkedMember string
+	err := s.database.QueryRowContext(ctx,
+		`SELECT member_id FROM web_identity WHERE email = ?`, email).Scan(&linkedMember)
+	switch {
+	case err == nil && linkedMember == memberID:
+		return nil
+	case err == nil:
+		return fmt.Errorf("%w: %q", ErrEmailAlreadyLinked, email)
+	case !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%w: inspect email link: %v", ErrInternal, err)
+	}
+
+	var linkedEmail string
+	err = s.database.QueryRowContext(ctx,
+		`SELECT email FROM web_identity WHERE member_id = ?`, memberID).Scan(&linkedEmail)
+	switch {
+	case err == nil:
+		return fmt.Errorf("%w: member %q is linked to a different email", ErrMemberAlreadyLinked, memberID)
+	case !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%w: inspect member link: %v", ErrInternal, err)
+	}
+	// A constraint failed but neither link conflicts (for example a CHECK); that is a real failure.
+	return fmt.Errorf("%w: link email: %v", ErrInternal, cause)
 }
 
 func normalizeEmail(value string) (string, error) {

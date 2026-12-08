@@ -308,6 +308,32 @@ func TestLinkEmailDuplicate(t *testing.T) {
 		}
 	})
 
+	t.Run("re-linking the same email to the same member is idempotent", func(t *testing.T) {
+		service, database, _ := newLinkedService(t)
+
+		if err := service.LinkEmail(context.Background(), "household-1", "member-1", " Person@Example.com "); err != nil {
+			t.Fatalf("re-link: %v", err)
+		}
+		if got := countRows(t, database, "web_identity"); got != 1 {
+			t.Fatalf("web_identity rows: got %d, want 1", got)
+		}
+	})
+
+	t.Run("returns ErrMemberAlreadyLinked for a member with a different email", func(t *testing.T) {
+		service, database, _ := newLinkedService(t)
+
+		err := service.LinkEmail(context.Background(), "household-1", "member-1", "other@example.com")
+		if !errors.Is(err, auth.ErrMemberAlreadyLinked) {
+			t.Fatalf("link error: got %v, want ErrMemberAlreadyLinked", err)
+		}
+		if errors.Is(err, auth.ErrInternal) {
+			t.Fatalf("link error %v must not be ErrInternal", err)
+		}
+		if got := countRows(t, database, "web_identity"); got != 1 {
+			t.Fatalf("web_identity rows: got %d, want 1", got)
+		}
+	})
+
 	t.Run("still links distinct emails to distinct members", func(t *testing.T) {
 		database := newTestDatabase(t)
 		insertHousehold(t, database, "household-1", "member-1")
