@@ -10,12 +10,19 @@ import (
 type Planner struct {
 	households *Service
 	events     *DraftPlanEvents
+
+	confirmations *PlanConfirmedEvents
 }
 
 // NewPlanner returns a planner that resolves preferences through households and publishes each draft
 // it creates to events.
 func NewPlanner(households *Service, events *DraftPlanEvents) *Planner {
-	return &Planner{households: households, events: events}
+	return &Planner{households: households, events: events, confirmations: &PlanConfirmedEvents{}}
+}
+
+// PlanConfirmedEvents returns the events ConfirmPlan publishes to, for subscribing to confirmed plans.
+func (p *Planner) PlanConfirmedEvents() *PlanConfirmedEvents {
+	return p.confirmations
 }
 
 // CreateDraftPlan resolves the household's preferences for each night, chooses a dinner per night as
