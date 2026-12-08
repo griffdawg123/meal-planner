@@ -131,37 +131,45 @@ CREATE TABLE IF NOT EXISTS magic_link (
 CREATE INDEX IF NOT EXISTS magic_link_member
     ON magic_link (member_id);
 
--- Lifecycle rules live in triggers rather than CHECK constraints because
--- CREATE TABLE IF NOT EXISTS cannot add constraints to an existing table,
--- whereas these triggers are installed on existing databases as well.
-CREATE TRIGGER IF NOT EXISTS magic_link_valid_insert
-BEFORE INSERT ON magic_link
-WHEN typeof(NEW.token_hash) <> 'blob'
-    OR length(NEW.token_hash) <> 32
-    OR typeof(NEW.created_at) <> 'integer'
-    OR typeof(NEW.expires_at) <> 'integer'
-    OR NEW.expires_at <= NEW.created_at
-    OR (NEW.used_at IS NOT NULL AND (
-        typeof(NEW.used_at) <> 'integer'
-        OR NEW.used_at < NEW.created_at
-        OR NEW.used_at >= NEW.expires_at
-    ))
+-- Lifecycle rules live in a view and triggers rather than CHECK constraints
+-- because CREATE TABLE IF NOT EXISTS cannot add constraints to an existing
+-- table, whereas these are installed on existing databases as well.
+--
+-- invalid_magic_link is the single definition of those rules: it selects every
+-- row that breaks them. The triggers below reject any write that leaves the
+-- row in that view, and the cleanup DELETE discards rows already in it. The
+-- view and triggers are dropped and recreated on every apply so that an
+-- edited rule also takes effect on databases that already have the old one.
+DROP TRIGGER IF EXISTS magic_link_valid_insert;
+DROP TRIGGER IF EXISTS magic_link_valid_update;
+DROP VIEW IF EXISTS invalid_magic_link;
+
+CREATE VIEW invalid_magic_link AS
+SELECT rowid AS link_rowid
+FROM magic_link
+WHERE typeof(token_hash) <> 'blob'
+    OR length(token_hash) <> 32
+    OR typeof(created_at) <> 'integer'
+    OR typeof(expires_at) <> 'integer'
+    OR expires_at <= created_at
+    OR (used_at IS NOT NULL AND (
+        typeof(used_at) <> 'integer'
+        OR used_at < created_at
+        OR used_at >= expires_at
+    ));
+
+-- AFTER triggers, so the view can inspect the stored row; RAISE(ABORT)
+-- undoes the statement's changes.
+CREATE TRIGGER magic_link_valid_insert
+AFTER INSERT ON magic_link
+WHEN EXISTS (SELECT 1 FROM invalid_magic_link WHERE link_rowid = NEW.rowid)
 BEGIN
     SELECT RAISE(ABORT, 'invalid magic link lifecycle');
 END;
 
-CREATE TRIGGER IF NOT EXISTS magic_link_valid_update
-BEFORE UPDATE ON magic_link
-WHEN typeof(NEW.token_hash) <> 'blob'
-    OR length(NEW.token_hash) <> 32
-    OR typeof(NEW.created_at) <> 'integer'
-    OR typeof(NEW.expires_at) <> 'integer'
-    OR NEW.expires_at <= NEW.created_at
-    OR (NEW.used_at IS NOT NULL AND (
-        typeof(NEW.used_at) <> 'integer'
-        OR NEW.used_at < NEW.created_at
-        OR NEW.used_at >= NEW.expires_at
-    ))
+CREATE TRIGGER magic_link_valid_update
+AFTER UPDATE ON magic_link
+WHEN EXISTS (SELECT 1 FROM invalid_magic_link WHERE link_rowid = NEW.rowid)
 BEGIN
     SELECT RAISE(ABORT, 'invalid magic link lifecycle');
 END;
@@ -179,16 +187,7 @@ END;
 -- any such row rather than repair it. After the first upgrade this matches
 -- nothing, keeping the schema safe to reapply.
 DELETE FROM magic_link
-WHERE typeof(token_hash) <> 'blob'
-    OR length(token_hash) <> 32
-    OR typeof(created_at) <> 'integer'
-    OR typeof(expires_at) <> 'integer'
-    OR expires_at <= created_at
-    OR (used_at IS NOT NULL AND (
-        typeof(used_at) <> 'integer'
-        OR used_at < created_at
-        OR used_at >= expires_at
-    ));
+WHERE rowid IN (SELECT link_rowid FROM invalid_magic_link);
 
 CREATE TABLE IF NOT EXISTS web_session (
     token_hash BLOB PRIMARY KEY
