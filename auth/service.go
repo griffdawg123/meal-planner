@@ -153,7 +153,11 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 	// ErrInternal), so it is logged and ignored.
 	if shouldPrune() {
 		if err := s.pruneExpired(ctx, now); err != nil {
-			log.Printf("auth: %v", err)
+			// A cancelled context also fails BeginTx below, which reports the real outcome, so
+			// don't log the same cancellation twice.
+			if ctx.Err() == nil {
+				log.Printf("auth: %v", err)
+			}
 		}
 	}
 
@@ -191,19 +195,21 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 
 // pruneExpired deletes magic links that were used or have expired and sessions that have expired,
 // so those tables do not grow without bound. It runs opportunistically on a sample of verifications (see pruneOneIn);
-// callers treat its failure as non-fatal.
+// callers treat its failure as non-fatal. Each table is pruned independently: a failure on one
+// does not skip the other, and all failures are returned joined.
 func (s *Service) pruneExpired(ctx context.Context, now time.Time) error {
+	var errs []error
 	if _, err := s.database.ExecContext(ctx, `
 		DELETE FROM magic_link WHERE used_at IS NOT NULL OR expires_at <= ?
 	`, now.Unix()); err != nil {
-		return fmt.Errorf("%w: prune magic links: %v", ErrInternal, err)
+		errs = append(errs, fmt.Errorf("prune magic links: %w", err))
 	}
 	if _, err := s.database.ExecContext(ctx, `
 		DELETE FROM web_session WHERE expires_at <= ?
 	`, now.Unix()); err != nil {
-		return fmt.Errorf("%w: prune sessions: %v", ErrInternal, err)
+		errs = append(errs, fmt.Errorf("prune sessions: %w", err))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // ResolveSession returns the household and member authenticated by an unexpired session token.
