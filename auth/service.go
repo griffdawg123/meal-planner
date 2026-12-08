@@ -124,6 +124,10 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 	now := time.Now().UTC()
 	expiresAt := time.Unix(now.Add(sessionLifetime).Unix(), 0).UTC()
 
+	if err := s.pruneExpired(ctx, now); err != nil {
+		return Session{}, err
+	}
+
 	tx, err := s.database.BeginTx(ctx, nil)
 	if err != nil {
 		return Session{}, fmt.Errorf("%w: begin verification: %v", ErrInternal, err)
@@ -154,6 +158,22 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 	}
 
 	return Session{Token: sessionToken, ExpiresAt: expiresAt}, nil
+}
+
+// pruneExpired deletes magic links that were used or have expired and sessions that have expired,
+// so those tables do not grow without bound. It runs opportunistically on each verification.
+func (s *Service) pruneExpired(ctx context.Context, now time.Time) error {
+	if _, err := s.database.ExecContext(ctx, `
+		DELETE FROM magic_link WHERE used_at IS NOT NULL OR expires_at <= ?
+	`, now.Unix()); err != nil {
+		return fmt.Errorf("%w: prune magic links: %v", ErrInternal, err)
+	}
+	if _, err := s.database.ExecContext(ctx, `
+		DELETE FROM web_session WHERE expires_at <= ?
+	`, now.Unix()); err != nil {
+		return fmt.Errorf("%w: prune sessions: %v", ErrInternal, err)
+	}
+	return nil
 }
 
 // ResolveSession returns the household and member authenticated by an unexpired session token.

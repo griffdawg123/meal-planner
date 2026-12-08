@@ -132,7 +132,7 @@ func TestMagicLinkAuthentication(t *testing.T) {
 		}
 	})
 
-	t.Run("issues no session and leaves the link unused when it has expired", func(t *testing.T) {
+	t.Run("issues no session and prunes the link when it has expired", func(t *testing.T) {
 		service, database, token := newLinkedService(t)
 
 		if _, err := database.Exec(`UPDATE magic_link SET created_at = -1, expires_at = 0`); err != nil {
@@ -145,12 +145,8 @@ func TestMagicLinkAuthentication(t *testing.T) {
 		if got := countRows(t, database, "web_session"); got != 0 {
 			t.Errorf("web sessions: got %d, want 0", got)
 		}
-		var usedAt sql.NullInt64
-		if err := database.QueryRow(`SELECT used_at FROM magic_link`).Scan(&usedAt); err != nil {
-			t.Fatalf("read magic link: %v", err)
-		}
-		if usedAt.Valid {
-			t.Errorf("expired magic link used_at: got %d, want NULL", usedAt.Int64)
+		if got := countRows(t, database, "magic_link"); got != 0 {
+			t.Errorf("expired magic links: got %d, want 0", got)
 		}
 	})
 
@@ -228,6 +224,46 @@ func TestMagicLinkAuthentication(t *testing.T) {
 
 		if _, err := service.ResolveSession(context.Background(), session.Token); !errors.Is(err, auth.ErrInvalidSession) {
 			t.Fatalf("expired session error: got %v, want ErrInvalidSession", err)
+		}
+	})
+
+	t.Run("prunes used and expired magic links and expired sessions on verification", func(t *testing.T) {
+		service, database, firstToken := newLinkedService(t)
+		if _, err := service.VerifyMagicLink(context.Background(), firstToken); err != nil {
+			t.Fatalf("verify first magic link: %v", err)
+		}
+		expiredToken, err := service.RequestMagicLink(context.Background(), "person@example.com")
+		if err != nil {
+			t.Fatalf("request expiring magic link: %v", err)
+		}
+		if _, err := database.Exec(`UPDATE web_session SET created_at = -1, expires_at = 0`); err != nil {
+			t.Fatalf("expire session: %v", err)
+		}
+		if _, err := database.Exec(`
+			UPDATE magic_link SET created_at = -1, expires_at = 0 WHERE used_at IS NULL
+		`); err != nil {
+			t.Fatalf("expire magic link: %v", err)
+		}
+		freshToken, err := service.RequestMagicLink(context.Background(), "person@example.com")
+		if err != nil {
+			t.Fatalf("request fresh magic link: %v", err)
+		}
+
+		if _, err := service.VerifyMagicLink(context.Background(), expiredToken); !errors.Is(err, auth.ErrInvalidMagicLink) {
+			t.Fatalf("expired link error: got %v, want ErrInvalidMagicLink", err)
+		}
+		if got := countRows(t, database, "magic_link"); got != 1 {
+			t.Errorf("magic_link rows after pruning: got %d, want 1 (the fresh link)", got)
+		}
+		if got := countRows(t, database, "web_session"); got != 0 {
+			t.Errorf("web_session rows after pruning: got %d, want 0", got)
+		}
+
+		if _, err := service.VerifyMagicLink(context.Background(), freshToken); err != nil {
+			t.Fatalf("verify fresh magic link: %v", err)
+		}
+		if got := countRows(t, database, "web_session"); got != 1 {
+			t.Errorf("web_session rows after verification: got %d, want 1", got)
 		}
 	})
 
