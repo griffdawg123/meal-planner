@@ -267,6 +267,44 @@ func TestMagicLinkAuthentication(t *testing.T) {
 		}
 	})
 
+	t.Run("ignores a pruning failure during verification", func(t *testing.T) {
+		service, database, firstToken := newLinkedService(t)
+		if _, err := service.VerifyMagicLink(context.Background(), firstToken); err != nil {
+			t.Fatalf("verify first magic link: %v", err)
+		}
+		validToken, err := service.RequestMagicLink(context.Background(), "person@example.com")
+		if err != nil {
+			t.Fatalf("request magic link: %v", err)
+		}
+		if _, err := database.Exec(`UPDATE web_session SET created_at = -1, expires_at = 0`); err != nil {
+			t.Fatalf("expire session: %v", err)
+		}
+		// The used link and expired session now exist, so both prune DELETEs have rows to remove;
+		// make each of them fail.
+		for _, table := range []string{"magic_link", "web_session"} {
+			if _, err := database.Exec(`
+				CREATE TRIGGER block_` + table + `_delete BEFORE DELETE ON ` + table + `
+				BEGIN SELECT RAISE(ABORT, 'delete blocked'); END
+			`); err != nil {
+				t.Fatalf("create %s delete trigger: %v", table, err)
+			}
+		}
+
+		if _, err := service.VerifyMagicLink(context.Background(), "not-a-real-token"); !errors.Is(err, auth.ErrInvalidMagicLink) {
+			t.Fatalf("invalid link error: got %v, want ErrInvalidMagicLink", err)
+		}
+		if _, err := service.VerifyMagicLink(context.Background(), firstToken); !errors.Is(err, auth.ErrInvalidMagicLink) {
+			t.Fatalf("used link error: got %v, want ErrInvalidMagicLink", err)
+		}
+		session, err := service.VerifyMagicLink(context.Background(), validToken)
+		if err != nil {
+			t.Fatalf("verify valid link despite prune failure: %v", err)
+		}
+		if _, err := service.ResolveSession(context.Background(), session.Token); err != nil {
+			t.Fatalf("resolve new session: %v", err)
+		}
+	})
+
 	t.Run("rejects an email that is not linked to a member", func(t *testing.T) {
 		service := auth.NewService(newTestDatabase(t))
 
