@@ -45,6 +45,17 @@ func TestErrorReply(t *testing.T) {
 		}
 	})
 
+	t.Run("prefers the undrafted-night reply over a wrapped invalid-input error", func(t *testing.T) {
+		err := fmt.Errorf("revise: %w", errors.Join(household.ErrInvalidInput, household.ErrNightNotDrafted))
+
+		got := telegram.ErrorReply(err)
+
+		want := telegram.ErrorReply(household.ErrNightNotDrafted)
+		if got != want || got == telegram.ErrorReply(household.ErrInvalidInput) {
+			t.Fatalf("reply: got %q, want the undrafted-night reply %q", got, want)
+		}
+	})
+
 	t.Run("explains each known failure in plain language", func(t *testing.T) {
 		cases := []struct {
 			err  error
@@ -57,6 +68,7 @@ func TestErrorReply(t *testing.T) {
 			{auth.ErrMemberNotFound, "I couldn't find that person in your household."},
 			{household.ErrPreferenceNotFound, "I couldn't find that preference in your household."},
 			{household.ErrHouseholdNotFound, "I couldn't find your household."},
+			{household.ErrNightNotDrafted, "That night isn't part of your current draft plan, so nothing was changed."},
 			{household.ErrInvalidInput, "Some details were missing or not valid, so nothing was changed."},
 			{auth.ErrInvalidInput, "Some details were missing or not valid, so nothing was changed."},
 		}

@@ -348,6 +348,98 @@ func TestPlannerReviseDinner(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects a malformed night as invalid input, not as an undrafted night", func(t *testing.T) {
+		service, created, planner, revisions, _ := newAllergicHousehold(t)
+
+		for _, night := range []string{"garbage", "", "2026-13-40", "10/05/2026"} {
+			err := planner.ReviseDinner(context.Background(), created.ID, night, padThai)
+			if !errors.Is(err, household.ErrInvalidInput) {
+				t.Errorf("revise night %q: got %v, want it to wrap %v", night, err, household.ErrInvalidInput)
+			}
+			if errors.Is(err, household.ErrNightNotDrafted) {
+				t.Errorf("revise night %q: got %v, must not report the night as undrafted", night, err)
+			}
+		}
+		if len(*revisions) != 0 {
+			t.Errorf("published revisions: got %+v, want none", *revisions)
+		}
+		stored, _ := service.DraftDinners(context.Background(), created.ID)
+		if len(stored) != 1 || stored[0].Title != "Original" {
+			t.Errorf("stored dinners: got %+v, want only the original", stored)
+		}
+	})
+
+	t.Run("error precedence: malformed night, unknown household, hard constraint, validator, then undrafted night", func(t *testing.T) {
+		service, created, planner, revisions, _ := newAllergicHousehold(t)
+		undrafted := "2026-10-09"
+		badMeal := household.Meal{Title: "Pad thai", Description: " "}
+
+		cases := []struct {
+			name        string
+			householdID string
+			night       string
+			meal        household.Meal
+			want        error
+		}{
+			{"malformed night beats unknown household", "no-such-household", "garbage", satay, household.ErrInvalidInput},
+			{"unknown household beats undrafted night", "no-such-household", undrafted, satay, household.ErrHouseholdNotFound},
+			{"hard constraint beats undrafted night", created.ID, undrafted, satay, household.ErrHardConstraint},
+			{"validator beats undrafted night", created.ID, undrafted, badMeal, household.ErrInvalidInput},
+			{"undrafted night is reported last", created.ID, undrafted, padThai, household.ErrNightNotDrafted},
+		}
+		for _, c := range cases {
+			err := planner.ReviseDinner(context.Background(), c.householdID, c.night, c.meal)
+			if !errors.Is(err, c.want) {
+				t.Errorf("%s: got %v, want it to wrap %v", c.name, err, c.want)
+			}
+		}
+		if err := planner.ReviseDinner(context.Background(), created.ID, undrafted, satay); errors.Is(err, household.ErrNightNotDrafted) {
+			t.Errorf("allergen meal on undrafted night: got %v, must not be masked as undrafted", err)
+		}
+		if len(*revisions) != 0 {
+			t.Errorf("published revisions: got %+v, want none", *revisions)
+		}
+		stored, _ := service.DraftDinners(context.Background(), created.ID)
+		if len(stored) != 1 || stored[0].Title != "Original" {
+			t.Errorf("stored dinners: got %+v, want only the original", stored)
+		}
+	})
+
+	t.Run("does not re-create a night removed from the draft after the checks but before the save", func(t *testing.T) {
+		service, created, planner, revisions, _ := newAllergicHousehold(t)
+		// The validator runs after the preference checks and just before the save, so replacing the
+		// draft from inside it stands in for a concurrent CreateDraftPlan landing in that window.
+		planner.ValidateRevisionsWith(func(household.DraftDinner) error {
+			return service.ReplaceDraftDinners(context.Background(), created.ID, household.DraftDinner{Night: "2026-10-06", Title: "New plan", Description: "Replaced."})
+		})
+
+		err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", padThai)
+		if !errors.Is(err, household.ErrNightNotDrafted) {
+			t.Errorf("revise dinner: got %v, want it to wrap %v", err, household.ErrNightNotDrafted)
+		}
+		if len(*revisions) != 0 {
+			t.Errorf("published revisions: got %+v, want none", *revisions)
+		}
+		stored, _ := service.DraftDinners(context.Background(), created.ID)
+		want := []household.DraftDinner{{Night: "2026-10-06", Title: "New plan", Description: "Replaced."}}
+		if !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v (the removed night must stay removed)", stored, want)
+		}
+	})
+
+	t.Run("stores the title and description with surrounding whitespace trimmed", func(t *testing.T) {
+		service, created, planner, _, _ := newAllergicHousehold(t)
+
+		if err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", household.Meal{Title: "  Pad thai ", Description: "\tNoodles.\n"}); err != nil {
+			t.Fatalf("revise dinner: %v", err)
+		}
+		stored, _ := service.DraftDinners(context.Background(), created.ID)
+		want := []household.DraftDinner{{Night: "2026-10-05", Title: "Pad thai", Description: "Noodles."}}
+		if !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
+		}
+	})
+
 	t.Run("revising the same night twice succeeds both times and the second revision wins", func(t *testing.T) {
 		service, created, planner, revisions, _ := newAllergicHousehold(t)
 

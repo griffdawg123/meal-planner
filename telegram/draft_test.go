@@ -228,4 +228,8 @@ func TestValidateDinnerRevision(t *testing.T) {
 	if !errors.Is(err, telegram.ErrInvalidDraft) {
 		t.Errorf("dinner without a description: got %v, want %v", err, telegram.ErrInvalidDraft)
 	}
+	err = telegram.ValidateDinnerRevision(household.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: strings.Repeat("x", telegram.MaxMessageLength)})
+	if !errors.Is(err, telegram.ErrMessageTooLong) {
+		t.Errorf("oversized dinner: got %v, want %v", err, telegram.ErrMessageTooLong)
+	}
 }
