@@ -25,8 +25,10 @@ func New(database *sql.DB, sender telegram.Sender) *App {
 	households := household.NewService(database)
 	authentication := auth.NewService(database)
 	events := &household.DraftPlanEvents{}
-	telegram.NewDraftPlanNotifier(authentication, sender).Subscribe(events)
+	notifier := telegram.NewDraftPlanNotifier(authentication, sender)
+	notifier.Subscribe(events)
 	planner := household.NewPlanner(households, events)
+	notifier.SubscribeRevisions(planner.DraftDinnerRevisedEvents())
 	return &App{
 		Households:      households,
 		Auth:            authentication,

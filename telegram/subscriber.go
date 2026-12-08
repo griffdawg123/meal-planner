@@ -62,3 +62,22 @@ func (n *DraftPlanNotifier) HandleDraftPlanCreated(ctx context.Context, event ho
 	}
 	return nil
 }
+
+// SubscribeRevisions registers the notifier for every revised dinner published to events.
+func (n *DraftPlanNotifier) SubscribeRevisions(events *household.DraftDinnerRevisedEvents) {
+	events.Subscribe(n.HandleDraftDinnerRevised)
+}
+
+// HandleDraftDinnerRevised resolves the household's members and tells each linked one which night
+// changed and to what, as DeliverDinnerRevision does. If recipients cannot be resolved, nobody is
+// messaged.
+func (n *DraftPlanNotifier) HandleDraftDinnerRevised(ctx context.Context, event household.DraftDinnerRevised) error {
+	recipients, err := HouseholdRecipients(ctx, n.directory, event.HouseholdID)
+	if err != nil {
+		return err
+	}
+	if err := DeliverDinnerRevision(ctx, n.sender, recipients, DraftDinner(event.Dinner)); err != nil {
+		return fmt.Errorf("deliver revised dinner to household %q: %w", event.HouseholdID, err)
+	}
+	return nil
+}

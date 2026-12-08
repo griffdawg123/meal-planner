@@ -42,6 +42,40 @@ type DraftDinner struct {
 	Description string
 }
 
+// FormatDinnerRevision renders the replacement of one night's dinner as a Telegram message, to be
+// sent with ParseMode. It names the night that changed, such as "Tue 6 Oct changed to: ...", so it
+// cannot be mistaken for a whole draft plan. It returns ErrInvalidDraft for a malformed dinner and
+// ErrMessageTooLong if the message would exceed MaxMessageLength.
+func FormatDinnerRevision(dinner DraftDinner) (string, error) {
+	night, title, description, err := validateDinner(dinner)
+	if err != nil {
+		return "", err
+	}
+	heading := night.Format("Mon 2 Jan") + " changed to: "
+	visible := fmt.Sprintf("%s%s\n%s", heading, title, description)
+	if length := len(utf16.Encode([]rune(visible))); length > MaxMessageLength {
+		return "", fmt.Errorf("%w: %d UTF-16 code units, limit %d", ErrMessageTooLong, length, MaxMessageLength)
+	}
+	return fmt.Sprintf("<b>%s%s</b>\n%s", heading, html.EscapeString(title), html.EscapeString(description)), nil
+}
+
+// validateDinner parses a dinner's night and trims its title and description, requiring all three.
+func validateDinner(dinner DraftDinner) (night time.Time, title, description string, err error) {
+	night, err = time.Parse(nightLayout, dinner.Night)
+	if err != nil {
+		return time.Time{}, "", "", fmt.Errorf("%w: night %q must be a YYYY-MM-DD date", ErrInvalidDraft, dinner.Night)
+	}
+	title = strings.TrimSpace(dinner.Title)
+	if title == "" {
+		return time.Time{}, "", "", fmt.Errorf("%w: dinner on %s has no title", ErrInvalidDraft, dinner.Night)
+	}
+	description = strings.TrimSpace(dinner.Description)
+	if description == "" {
+		return time.Time{}, "", "", fmt.Errorf("%w: dinner on %s has no description", ErrInvalidDraft, dinner.Night)
+	}
+	return night, title, description, nil
+}
+
 // FormatDraftPlan renders a draft plan as a Telegram message, to be sent with ParseMode, listing
 // each dinner's night, title, and short description in the order given. Titles and descriptions
 // are escaped, so they may contain any text. It returns ErrInvalidDraft for a malformed draft and
@@ -56,17 +90,9 @@ func FormatDraftPlan(dinners []DraftDinner) (string, error) {
 	message.WriteString("<b>Draft dinner plan</b>")
 	visible.WriteString("Draft dinner plan")
 	for _, dinner := range dinners {
-		night, err := time.Parse(nightLayout, dinner.Night)
+		night, title, description, err := validateDinner(dinner)
 		if err != nil {
-			return "", fmt.Errorf("%w: night %q must be a YYYY-MM-DD date", ErrInvalidDraft, dinner.Night)
-		}
-		title := strings.TrimSpace(dinner.Title)
-		if title == "" {
-			return "", fmt.Errorf("%w: dinner on %s has no title", ErrInvalidDraft, dinner.Night)
-		}
-		description := strings.TrimSpace(dinner.Description)
-		if description == "" {
-			return "", fmt.Errorf("%w: dinner on %s has no description", ErrInvalidDraft, dinner.Night)
+			return "", err
 		}
 		heading := night.Format("Mon 2 Jan") + ": "
 		fmt.Fprintf(&message, "\n\n<b>%s%s</b>\n%s", heading, html.EscapeString(title), html.EscapeString(description))
