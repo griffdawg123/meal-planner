@@ -104,10 +104,9 @@ func TestFormatDraftPlan(t *testing.T) {
 		}
 	})
 
-	t.Run("counts Unicode code points, not UTF-16 code units, against the limit", func(t *testing.T) {
-		// An emoji outside the Basic Multilingual Plane is two UTF-16 code units but one code
-		// point, and Telegram's length limit counts code points.
-		description := strings.Repeat("a", descriptionBudget-1) + "🍜"
+	t.Run("counts UTF-16 code units, so an emoji outside the BMP counts as two", func(t *testing.T) {
+		// 🍜 is one code point but two UTF-16 code units; this fills the limit exactly.
+		description := strings.Repeat("a", descriptionBudget-2) + "🍜"
 		got, err := telegram.FormatDraftPlan([]telegram.DraftDinner{
 			{Night: "2026-10-05", Title: "Pad thai", Description: description},
 		})
@@ -138,6 +137,8 @@ func TestFormatDraftPlan(t *testing.T) {
 			{name: "one character over", description: strings.Repeat("a", descriptionBudget+1)},
 			{name: "description alone at the limit", description: strings.Repeat("a", telegram.MaxMessageLength)},
 			{name: "one emoji over", description: strings.Repeat("a", descriptionBudget) + "🍜"},
+			// Within the limit by code points, one unit over by UTF-16 code units.
+			{name: "emoji one UTF-16 unit over", description: strings.Repeat("a", descriptionBudget-1) + "🍜"},
 		}
 		for _, test := range tests {
 			t.Run(test.name, func(t *testing.T) {
