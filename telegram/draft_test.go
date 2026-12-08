@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/griffdawg123/meal-planner/household"
 	"github.com/griffdawg123/meal-planner/telegram"
 )
 
@@ -154,4 +155,77 @@ func TestFormatDraftPlan(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestFormatDinnerRevision(t *testing.T) {
+	t.Run("names the night that changed and the new dinner", func(t *testing.T) {
+		got, err := telegram.FormatDinnerRevision(telegram.DraftDinner{Night: "2026-10-06", Title: "Lasagne", Description: "Baked beef and tomato layers."})
+		if err != nil {
+			t.Fatalf("format dinner revision: %v", err)
+		}
+
+		want := "<b>Tue 6 Oct changed to: Lasagne</b>\nBaked beef and tomato layers."
+		if got != want {
+			t.Fatalf("message: got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("escapes HTML special characters and trims surrounding whitespace", func(t *testing.T) {
+		got, err := telegram.FormatDinnerRevision(telegram.DraftDinner{Night: "2026-10-05", Title: "  Mac & <cheese> ", Description: " Kids > adults. "})
+		if err != nil {
+			t.Fatalf("format dinner revision: %v", err)
+		}
+
+		want := "<b>Mon 5 Oct changed to: Mac &amp; &lt;cheese&gt;</b>\nKids &gt; adults."
+		if got != want {
+			t.Fatalf("message: got %q, want %q", got, want)
+		}
+	})
+
+	for _, test := range []struct {
+		name   string
+		dinner telegram.DraftDinner
+	}{
+		{name: "an invalid night", dinner: telegram.DraftDinner{Night: "tomorrow", Title: "Pad thai", Description: "Noodles."}},
+		{name: "an empty title", dinner: telegram.DraftDinner{Night: "2026-10-05", Title: " ", Description: "Noodles."}},
+		{name: "an empty description", dinner: telegram.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: "\t"}},
+	} {
+		t.Run("rejects "+test.name, func(t *testing.T) {
+			got, err := telegram.FormatDinnerRevision(test.dinner)
+			if !errors.Is(err, telegram.ErrInvalidDraft) {
+				t.Fatalf("error: got %v, want %v", err, telegram.ErrInvalidDraft)
+			}
+			if got != "" {
+				t.Errorf("message: got %q, want empty", got)
+			}
+		})
+	}
+
+	t.Run("measures the limit in UTF-16 code units on the visible text", func(t *testing.T) {
+		// "Mon 5 Oct changed to: Pad thai\n" is 31 units, so a description of 4065 units fits exactly.
+		fits := telegram.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: strings.Repeat("x", 4096-31)}
+		if _, err := telegram.FormatDinnerRevision(fits); err != nil {
+			t.Fatalf("message at the limit: got %v, want nil", err)
+		}
+		// Each 🍜 is 2 UTF-16 code units, so one fewer x plus one noodle bowl is one unit over.
+		over := fits
+		over.Description = strings.Repeat("x", 4096-31-1) + "🍜"
+		got, err := telegram.FormatDinnerRevision(over)
+		if !errors.Is(err, telegram.ErrMessageTooLong) {
+			t.Fatalf("error: got %v, want %v", err, telegram.ErrMessageTooLong)
+		}
+		if got != "" {
+			t.Errorf("message: got %q, want empty", got)
+		}
+	})
+}
+
+func TestValidateDinnerRevision(t *testing.T) {
+	if err := telegram.ValidateDinnerRevision(household.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: "Noodles."}); err != nil {
+		t.Errorf("valid dinner: got %v, want nil", err)
+	}
+	err := telegram.ValidateDinnerRevision(household.DraftDinner{Night: "2026-10-05", Title: "Pad thai"})
+	if !errors.Is(err, telegram.ErrInvalidDraft) {
+		t.Errorf("dinner without a description: got %v, want %v", err, telegram.ErrInvalidDraft)
+	}
 }

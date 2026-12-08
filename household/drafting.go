@@ -94,6 +94,11 @@ func (p *Planner) ReviseDinner(ctx context.Context, householdID, night string, m
 		return fmt.Errorf("%w: %s", ErrNightNotDrafted, night)
 	}
 
+	// The hard-constraint check below and the SaveDraftDinners write further down run in separate
+	// transactions, so a preference or away night changed in between is not reflected in the meal
+	// that gets stored. That window is accepted for now: a revision is a single member's quick
+	// request, the window is milliseconds wide, and closing it would mean one transaction spanning
+	// the preference reads and the save.
 	preferences, err := p.households.NightPreferences(ctx, householdID, night)
 	if err != nil {
 		return err

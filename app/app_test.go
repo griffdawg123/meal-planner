@@ -77,6 +77,66 @@ func TestDraftPlanDelivery(t *testing.T) {
 	})
 }
 
+func TestDinnerRevisionDelivery(t *testing.T) {
+	t.Run("replacing a dinner stores it and messages every linked household member, proving revisions are wired in app.New", func(t *testing.T) {
+		ctx := context.Background()
+		sender := &recordingSender{}
+		application := app.New(newTestDatabase(t), sender)
+
+		created, err := application.Households.CreateHousehold(ctx, "Household", "Australia/Sydney", "Founder")
+		if err != nil {
+			t.Fatalf("create household: %v", err)
+		}
+		linked, err := application.Households.AddMember(ctx, created.ID, "Linked Member")
+		if err != nil {
+			t.Fatalf("add linked member: %v", err)
+		}
+		for telegramUserID, memberID := range map[int64]string{1001: created.CreatorID, 1002: linked.ID} {
+			code, err := application.Auth.RequestTelegramLinkCode(ctx, created.ID, memberID)
+			if err != nil {
+				t.Fatalf("request telegram link code: %v", err)
+			}
+			if _, err := application.Auth.LinkTelegram(ctx, telegramUserID, code); err != nil {
+				t.Fatalf("link telegram: %v", err)
+			}
+		}
+		original := household.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: "Noodles."}
+		if err := application.Households.ReplaceDraftDinners(ctx, created.ID, original); err != nil {
+			t.Fatalf("seed draft: %v", err)
+		}
+
+		meal := household.Meal{Title: "Minestrone", Description: "Vegetable soup with pasta."}
+		if err := application.Commands.ReplaceDinner(ctx, 1001, "2026-10-05", meal); err != nil {
+			t.Fatalf("replace dinner: got %v, want nil", err)
+		}
+
+		revised := household.DraftDinner{Night: "2026-10-05", Title: "Minestrone", Description: "Vegetable soup with pasta."}
+		stored, err := application.Households.DraftDinners(ctx, created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if want := []household.DraftDinner{revised}; !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want %+v", stored, want)
+		}
+
+		revision, err := telegram.FormatDinnerRevision(telegram.DraftDinner(revised))
+		if err != nil {
+			t.Fatalf("format dinner revision: %v", err)
+		}
+		// Whether the requester also gets a confirmation reply is not this test's concern: it asserts
+		// that every linked member was sent the revision itself.
+		gotChats := map[int64]bool{}
+		for _, message := range sender.sent {
+			if message.Text == revision && message.ParseMode == telegram.ParseMode {
+				gotChats[message.ChatID] = true
+			}
+		}
+		if want := map[int64]bool{1001: true, 1002: true}; !reflect.DeepEqual(gotChats, want) {
+			t.Errorf("members sent the revision: got %v, want %v (all sent: %+v)", gotChats, want, sender.sent)
+		}
+	})
+}
+
 func TestTelegramBlockedMutations(t *testing.T) {
 	// newLinkedHousehold composes the application and creates a household whose founder, linked as
 	// Telegram user 1001, is allergic to peanuts, alongside another household linked as user 2001.
