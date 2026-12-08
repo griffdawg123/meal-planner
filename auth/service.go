@@ -134,9 +134,9 @@ func (s *Service) VerifyMagicLink(ctx context.Context, token string) (Session, e
 	err = tx.QueryRowContext(ctx, `
 		UPDATE magic_link
 		SET used_at = ?
-		WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+		WHERE token_hash = ? AND used_at IS NULL AND created_at <= ? AND expires_at > ?
 		RETURNING member_id
-	`, now.Unix(), hashToken(token), now.Unix()).Scan(&memberID)
+	`, now.Unix(), hashToken(token), now.Unix(), now.Unix()).Scan(&memberID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrInvalidMagicLink
 	}
