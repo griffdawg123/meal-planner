@@ -121,6 +121,44 @@ func TestPlannerCreateDraftPlan(t *testing.T) {
 		}
 	})
 
+	// A night listed twice is not deduplicated: PlanDinners plans a dinner for each entry, the draft
+	// event and the returned dinners carry both, and the store, keyed by night, keeps the later entry.
+	// This is accepted rather than fixed: nothing is corrupted, and callers pass distinct nights.
+	t.Run("a night listed twice stores one dinner, the later one, but publishes both", func(t *testing.T) {
+		service := household.NewService(newTestDatabase(t))
+		created, err := service.CreateHousehold(context.Background(), "Household", "Australia/Sydney", "Founder")
+		if err != nil {
+			t.Fatalf("create household: %v", err)
+		}
+		var events household.DraftPlanEvents
+		var published []household.DraftPlanCreated
+		events.Subscribe(func(_ context.Context, event household.DraftPlanCreated) error {
+			published = append(published, event)
+			return nil
+		})
+
+		dinners, err := household.NewPlanner(service, &events).CreateDraftPlan(
+			context.Background(), created.ID, []string{"2026-10-05", "2026-10-05"}, candidates[1:], nil,
+		)
+		if err != nil {
+			t.Fatalf("create draft plan: got %v, want nil", err)
+		}
+
+		if len(dinners) != 2 {
+			t.Errorf("dinners: got %+v, want one per listed night (2)", dinners)
+		}
+		if len(published) != 1 || len(published[0].Dinners) != 2 {
+			t.Fatalf("published events: got %+v, want one event with both dinners", published)
+		}
+		stored, err := service.DraftDinners(context.Background(), created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if want := []household.DraftDinner{published[0].Dinners[1]}; !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want the later entry %+v", stored, want)
+		}
+	})
+
 	t.Run("publishes nothing when no draft can be planned", func(t *testing.T) {
 		service := household.NewService(newTestDatabase(t))
 		created, err := service.CreateHousehold(context.Background(), "Household", "Australia/Sydney", "Founder")
@@ -307,6 +345,56 @@ func TestPlannerReviseDinner(t *testing.T) {
 					t.Errorf("stored dinners: got %+v, want the original kept %+v", stored, want)
 				}
 			})
+		}
+	})
+
+	t.Run("revising the same night twice succeeds both times and the second revision wins", func(t *testing.T) {
+		service, created, planner, revisions, _ := newAllergicHousehold(t)
+
+		for _, meal := range []household.Meal{padThai, minestrone} {
+			if err := planner.ReviseDinner(context.Background(), created.ID, "2026-10-05", meal); err != nil {
+				t.Fatalf("revise dinner to %q: got %v, want nil", meal.Title, err)
+			}
+		}
+
+		second := household.DraftDinner{Night: "2026-10-05", Title: "Minestrone", Description: "Vegetable soup with pasta."}
+		want := []household.DraftDinnerRevised{
+			{HouseholdID: created.ID, Dinner: household.DraftDinner{Night: "2026-10-05", Title: "Pad thai", Description: "Rice noodles with tofu and lime."}},
+			{HouseholdID: created.ID, Dinner: second},
+		}
+		if !reflect.DeepEqual(*revisions, want) {
+			t.Errorf("published revisions: got %+v, want %+v", *revisions, want)
+		}
+		stored, err := service.DraftDinners(context.Background(), created.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if want := []household.DraftDinner{second}; !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored dinners: got %+v, want one row holding the second revision %+v", stored, want)
+		}
+	})
+
+	t.Run("rejects a revision when nothing has been drafted for the household, storing and publishing nothing", func(t *testing.T) {
+		service, _, planner, revisions, drafts := newAllergicHousehold(t)
+		// A second household with no draft at all, as opposed to the seeded one above.
+		empty, err := service.CreateHousehold(context.Background(), "Empty Household", "Australia/Sydney", "Founder")
+		if err != nil {
+			t.Fatalf("create household: %v", err)
+		}
+
+		err = planner.ReviseDinner(context.Background(), empty.ID, "2026-10-05", padThai)
+		if !errors.Is(err, household.ErrNightNotDrafted) {
+			t.Errorf("revise dinner: got %v, want it to wrap %v", err, household.ErrNightNotDrafted)
+		}
+		if len(*revisions) != 0 || len(*drafts) != 0 {
+			t.Errorf("published: got revisions %+v and drafts %+v, want none", *revisions, *drafts)
+		}
+		stored, err := service.DraftDinners(context.Background(), empty.ID)
+		if err != nil {
+			t.Fatalf("read draft dinners: %v", err)
+		}
+		if len(stored) != 0 {
+			t.Errorf("stored dinners: got %+v, want none", stored)
 		}
 	})
 
