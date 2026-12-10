@@ -1,0 +1,33 @@
+# Runs Meal Planner with Docker Compose. See docs/self-hosting.md.
+#
+# Before the first start, put the Telegram bot token in secrets/telegram-bot-token:
+#
+#   install -d -m 700 secrets
+#   install -m 644 /dev/stdin secrets/telegram-bot-token
+#
+# An empty token file starts no bot. The program then initializes the database and exits.
+
+services:
+  meal-planner:
+    build: .
+    image: meal-planner:local
+    # The program exits with status 0 when no token is set, so this does not restart it in a loop.
+    restart: on-failure
+    volumes:
+      - meal-planner-data:/data
+    environment:
+      TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram-bot-token
+    secrets:
+      - telegram-bot-token
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  meal-planner-data:
+
+secrets:
+  telegram-bot-token:
+    file: ./secrets/telegram-bot-token

@@ -155,30 +155,15 @@ readable only by root on disk, and systemd gives the service a private copy at s
    Paste the token, press Enter, then press Ctrl-D. Reading from standard input keeps the token
    out of your shell history.
 
-3. Create `/etc/systemd/system/meal-planner.service`:
+3. Install the unit file from [`deploy/systemd/meal-planner.service`](../deploy/systemd/meal-planner.service):
 
-   ```ini
-   [Unit]
-   Description=Meal Planner
-   Wants=network-online.target
-   After=network-online.target
-
-   [Service]
-   ExecStart=/usr/local/bin/meal-planner -db /var/lib/meal-planner/meal-planner.db
-   DynamicUser=yes
-   StateDirectory=meal-planner
-   UMask=0077
-   LoadCredential=telegram-bot-token:/etc/meal-planner/telegram-bot-token
-   Environment=TELEGRAM_BOT_TOKEN_FILE=%d/telegram-bot-token
-   Restart=on-failure
-   RestartSec=10
-
-   [Install]
-   WantedBy=multi-user.target
+   ```bash
+   sudo install -m 644 deploy/systemd/meal-planner.service /etc/systemd/system/
    ```
 
-   `StateDirectory=` creates `/var/lib/meal-planner` and gives the service user ownership of it.
-   `%d` expands to the service's private credentials directory.
+   The unit's `StateDirectory=` creates `/var/lib/meal-planner` and gives the service user
+   ownership of it. `UMask=0077` makes the database readable only by that user.
+   `LoadCredential=` copies the token into a private credentials directory, which `%d` names.
 
 4. Start it and check the log:
 
@@ -188,14 +173,73 @@ readable only by root on disk, and systemd gives the service a private copy at s
    journalctl -u meal-planner -f
    ```
 
-## Example: containers
+## Example: Docker Compose
 
-The project does not publish a container image yet. If you build your own, mount a volume for the
-database directory, pass `-db` with a path inside that volume, and mount the token as a secret
-file. Docker and Kubernetes both place secrets in files, for example under `/run/secrets/`:
+The project does not publish a container image yet, but the repository includes a
+[`Dockerfile`](../Dockerfile) and a [`compose.yaml`](../compose.yaml) that build and run one. You
+need Docker with the Compose plugin; you don't need Go installed.
+
+The image holds only the static binary and runs it as an unprivileged user, UID 65532. It keeps
+the database at `/data/meal-planner.db` in a volume whose directory only that user can open. The
+Compose file mounts the token as a secret at `/run/secrets/telegram-bot-token`, runs the container
+with a read-only filesystem and no extra privileges, and restarts it only on failure.
+
+1. From a checkout of the repository, store the token in `secrets/telegram-bot-token`:
+
+   ```bash
+   install -d -m 700 secrets
+   install -m 644 /dev/stdin secrets/telegram-bot-token
+   ```
+
+   Paste the token, press Enter, then press Ctrl-D. Git ignores the `secrets` directory. The file
+   must be readable by the container's user, which is not your user, so it is mode 644. Mode 700
+   on the directory keeps other users on the machine from reading it.
+
+2. Build and start the container, then check the log:
+
+   ```bash
+   docker compose up --build -d
+   docker compose logs -f
+   ```
+
+The database lives in a Docker volume named after the checkout's directory, such as
+`meal-planner_meal-planner-data`. `docker compose down` keeps the volume. Don't add `-v`, because
+that deletes the database.
+
+To back up, stop the container, copy the file out, and restrict the copy:
 
 ```bash
-TELEGRAM_BOT_TOKEN_FILE=/run/secrets/telegram-bot-token
+docker compose stop
+docker compose cp meal-planner:/data/meal-planner.db "meal-planner-$(date +%F).db"
+chmod 600 "meal-planner-$(date +%F).db"
+docker compose start
 ```
 
-Don't pass the token with `docker run -e`, because `docker inspect` shows it.
+To restore, stop the container and copy the backup back into the volume. The image has no shell,
+so this uses a short-lived BusyBox container, which also gives the file back to the program's
+user and deletes any journal left by a crash, which SQLite would otherwise replay onto the
+restored file. Restoring with `docker compose cp` leaves the file owned by root, and the program
+then fails with `attempt to write a readonly database`.
+
+```bash
+docker compose stop
+docker run --rm --volumes-from "$(docker compose ps -aq meal-planner)" -v "$PWD:/backup:ro" \
+  busybox sh -c 'rm -f /data/meal-planner.db-journal &&
+    install -o 65532 -g 65532 -m 600 /backup/meal-planner-2026-12-10.db /data/meal-planner.db'
+docker compose start
+```
+
+Replace `meal-planner-2026-12-10.db` with the name of your backup file in the current directory.
+Git ignores `.db` files, so a backup in the checkout can't be committed by accident.
+
+### Other container setups
+
+To run the image without Compose, or under Kubernetes, mount a volume at `/data` and the token as
+a secret file, and set `TELEGRAM_BOT_TOKEN_FILE` to the file's path inside the container. Make the
+file readable by UID 65532. Don't pass the token with `docker run -e`, because `docker inspect`
+shows it.
+
+A named Docker volume starts with the image's `/data` directory, which UID 65532 already owns. A
+host directory bind-mounted at `/data` does not, so make it writable by that user with
+`sudo chown 65532:65532` and `chmod 700`, or set `securityContext.fsGroup: 65532` on Kubernetes.
+Otherwise the program exits with `apply schema: unable to open database file (14)`.
