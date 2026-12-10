@@ -52,6 +52,30 @@ git merge --ff-only origin/task/<name>
 
 If fast-forward integration is impossible, stop and report the divergence rather than rebasing, resetting, force-pushing, or guessing which side should win.
 
+## Claiming GitHub issues
+
+Parallel workers and agent swarms coordinate through the `in-progress` label so two of them do not work the same issue.
+
+1. Before starting implementation on an issue, check whether it is already claimed: it has the `in-progress` label or an open pull request references it. If it is claimed, do not duplicate the work; pick another issue or report the conflict.
+
+   ```bash
+   gh issue view <number> --json labels,state
+   gh pr list --state open --search "<number> in:body"
+   ```
+
+2. Claim the issue by adding the `in-progress` label before making any changes. Create the label first if the repository does not have it.
+
+   ```bash
+   gh label create in-progress --color FBCA04 --description "Claimed by a worker" 2>/dev/null || true
+   gh issue edit <number> --add-label in-progress
+   ```
+
+3. Release the claim by removing the label if you stop without opening a pull request, and once the work lands.
+
+   ```bash
+   gh issue edit <number> --remove-label in-progress
+   ```
+
 ## Branching and pull requests
 
 Do not commit or push directly to `main`. All work, local or in an orb, lands on a dedicated feature/task branch cut from `origin/main`, never on `main` itself.
