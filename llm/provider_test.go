@@ -10,7 +10,14 @@ import (
 )
 
 func TestValidateRecipe(t *testing.T) {
-	request := llm.RecipeRequest{Dinner: household.DraftDinner{Night: "2026-10-05", Title: "Fried rice"}, Portions: 3}
+	request := llm.RecipeRequest{
+		Dinner:   household.DraftDinner{Night: "2026-10-05", Title: "Fried rice"},
+		Portions: 3,
+		HardConstraints: []household.Preference{
+			{Value: "peanuts", Category: household.Allergy, Kind: household.Hard},
+			{Value: "under 30 minutes", Category: household.CookingTime, Kind: household.Hard},
+		},
+	}
 	valid := func() llm.Recipe {
 		return llm.Recipe{
 			Title:    "Fried rice",
@@ -19,12 +26,15 @@ func TestValidateRecipe(t *testing.T) {
 				{Name: "rice", Quantity: 400, Unit: "g"},
 				{Name: "eggs", Quantity: 2},
 			},
-			Steps: []string{"Cook the rice.", "Fry it with the eggs."},
+			Steps:     []string{"Cook the rice.", "Fry it with the eggs."},
+			Satisfies: []string{"Under 30 Minutes"},
+			// Dairy is not a hard constraint here, so conflicting with it is allowed.
+			Conflicts: []string{"dairy"},
 		}
 	}
 
 	if err := llm.ValidateRecipe(request, valid()); err != nil {
-		t.Fatalf("complete recipe with a counted ingredient: got %v, want nil", err)
+		t.Fatalf("complete recipe that honors every hard constraint: got %v, want nil", err)
 	}
 
 	tests := []struct {
@@ -39,8 +49,11 @@ func TestValidateRecipe(t *testing.T) {
 		{"zero quantity", func(r *llm.Recipe) { r.Ingredients[1].Quantity = 0 }},
 		{"negative quantity", func(r *llm.Recipe) { r.Ingredients[0].Quantity = -1 }},
 		{"NaN quantity", func(r *llm.Recipe) { r.Ingredients[0].Quantity = math.NaN() }},
+		{"infinite quantity", func(r *llm.Recipe) { r.Ingredients[0].Quantity = math.Inf(1) }},
 		{"no steps", func(r *llm.Recipe) { r.Steps = nil }},
 		{"blank step", func(r *llm.Recipe) { r.Steps[1] = "\n" }},
+		{"conflicts with a hard allergy in another letter case", func(r *llm.Recipe) { r.Conflicts = append(r.Conflicts, "Peanuts") }},
+		{"misses a hard cooking time", func(r *llm.Recipe) { r.Satisfies = nil }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -51,6 +64,16 @@ func TestValidateRecipe(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("zero portions even when requested", func(t *testing.T) {
+		zero := request
+		zero.Portions = 0
+		recipe := valid()
+		recipe.Portions = 0
+		if err := llm.ValidateRecipe(zero, recipe); !errors.Is(err, llm.ErrInvalidResponse) {
+			t.Fatalf("got %v, want ErrInvalidResponse", err)
+		}
+	})
 }
 
 func TestValidateIntent(t *testing.T) {

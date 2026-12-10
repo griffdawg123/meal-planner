@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -52,6 +53,12 @@ type Recipe struct {
 	Ingredients []Ingredient
 	// Steps are the cooking instructions, in order.
 	Steps []string
+	// Satisfies and Conflicts describe the recipe as household.Meal does: the preference values it
+	// fulfills, such as a cuisine or "under 30 minutes", and those it violates, such as an allergen
+	// it contains, a diet it breaks, or a disliked ingredient. ValidateRecipe checks them against
+	// the request's hard constraints.
+	Satisfies []string
+	Conflicts []string
 }
 
 // Ingredient is one line of a recipe's ingredient list, such as 400 g of rice or 2 eggs. Unit is
@@ -62,15 +69,18 @@ type Ingredient struct {
 	Unit     string
 }
 
-// IntentKind names a change a chat message can ask for. Each kind other than IntentUnknown
-// corresponds to a command the telegram package applies.
+// IntentKind names a change a chat message can ask for. Each kind other than IntentUnknown leads to
+// a command the telegram package applies, though not always directly: see IntentReplaceDinner.
 type IntentKind string
 
 const (
-	// IntentMarkAway records that a member is away on Intent.Nights.
+	// IntentMarkAway records that a member is away on Intent.Nights, as telegram.Commands.MarkAway
+	// does.
 	IntentMarkAway IntentKind = "mark_away"
 	// IntentReplaceDinner replaces the dinner on the single night in Intent.Nights with one matching
-	// Intent.Request, such as "something vegetarian".
+	// Intent.Request, such as "something vegetarian". It does not map directly onto
+	// telegram.Commands.ReplaceDinner, which takes a household.Meal: a meal matching Request must
+	// be chosen first, and that step does not exist yet (#228).
 	IntentReplaceDinner IntentKind = "replace_dinner"
 	// IntentConfirmPlan confirms the household's draft plan.
 	IntentConfirmPlan IntentKind = "confirm_plan"
@@ -104,15 +114,20 @@ type Intent struct {
 }
 
 // ValidateRecipe reports whether recipe is a usable answer to request: it has a title, makes the
-// requested number of portions, and has at least one ingredient and one step, every ingredient
-// named with a positive quantity and every step non-blank. Otherwise it returns an error wrapping
+// requested number of portions, which must be at least one, and has at least one ingredient and
+// one step, every ingredient named with a positive, finite quantity and every step non-blank. It
+// must also not break any of the request's hard constraints, judged by household.Blocked from its
+// Satisfies and Conflicts, the same rule planning uses. Otherwise it returns an error wrapping
 // ErrInvalidResponse that says what is wrong.
 //
-// It checks the recipe's shape only. Whether the recipe honors the household's hard constraints is
-// enforced by the planning workflow, which owns those rules.
+// The hard-constraint check trusts the recipe's Satisfies and Conflicts as the model reports them;
+// it cannot tell that a recipe contains an allergen it does not list.
 func ValidateRecipe(request RecipeRequest, recipe Recipe) error {
 	if strings.TrimSpace(recipe.Title) == "" {
 		return invalid("recipe has no title")
+	}
+	if recipe.Portions < 1 {
+		return invalid("recipe makes %d portions, want at least 1", recipe.Portions)
 	}
 	if recipe.Portions != request.Portions {
 		return invalid("recipe makes %d portions, want %d", recipe.Portions, request.Portions)
@@ -124,8 +139,8 @@ func ValidateRecipe(request RecipeRequest, recipe Recipe) error {
 		if strings.TrimSpace(ingredient.Name) == "" {
 			return invalid("ingredient %d has no name", i+1)
 		}
-		if !(ingredient.Quantity > 0) {
-			return invalid("ingredient %q has quantity %v, want a positive amount", ingredient.Name, ingredient.Quantity)
+		if !(ingredient.Quantity > 0) || math.IsInf(ingredient.Quantity, 1) {
+			return invalid("ingredient %q has quantity %v, want a positive, finite amount", ingredient.Name, ingredient.Quantity)
 		}
 	}
 	if len(recipe.Steps) == 0 {
@@ -135,6 +150,10 @@ func ValidateRecipe(request RecipeRequest, recipe Recipe) error {
 		if strings.TrimSpace(step) == "" {
 			return invalid("step %d is blank", i+1)
 		}
+	}
+	meal := household.Meal{Title: recipe.Title, Satisfies: recipe.Satisfies, Conflicts: recipe.Conflicts}
+	if household.Blocked(meal, request.HardConstraints) {
+		return invalid("recipe %q breaks a hard constraint", recipe.Title)
 	}
 	return nil
 }

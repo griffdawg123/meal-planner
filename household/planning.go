@@ -54,7 +54,7 @@ func PlanDinners(nights []NightPreferences, candidates, recent []Meal) ([]Meal, 
 
 		best, bestScore, found := Meal{}, 0.0, false
 		for _, meal := range candidates {
-			if blocked(meal, night.HardConstraints) {
+			if Blocked(meal, night.HardConstraints) {
 				continue
 			}
 			score := 0.0
@@ -121,9 +121,11 @@ func outcomes(dinner Meal, preferences []WeightedPreference) map[ledger]bool {
 	return won
 }
 
-// blocked reports whether meal breaks any constraint: by conflicting with an adverse one, or by
-// failing to satisfy a favorable one such as a required cooking time.
-func blocked(meal Meal, constraints []Preference) bool {
+// Blocked reports whether meal breaks any of constraints: by conflicting with an adverse one, such
+// as an allergy, diet, or dislike, or by failing to satisfy a favorable one, such as a required
+// cooking time. Values are compared regardless of letter case. Planning never chooses a blocked
+// meal, and the llm package rejects a generated recipe that is blocked by the same rule.
+func Blocked(meal Meal, constraints []Preference) bool {
 	for _, constraint := range constraints {
 		if adverse(constraint.Category) {
 			if relates(meal.Conflicts, constraint.Value) {
