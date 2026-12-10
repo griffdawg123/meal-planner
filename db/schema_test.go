@@ -93,6 +93,93 @@ func TestPreferenceSchema(t *testing.T) {
 	}
 }
 
+func TestStapleSchema(t *testing.T) {
+	t.Run("stores a staple ingredient for a household", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+
+		insertStaple(t, database, "staple-1", "household-1", "salt")
+
+		var name string
+		if err := database.QueryRow(`SELECT name FROM staple WHERE id = ?`, "staple-1").Scan(&name); err != nil {
+			t.Fatalf("read staple name: %v", err)
+		}
+		if name != "salt" {
+			t.Fatalf("staple name: got %q, want %q", name, "salt")
+		}
+	})
+
+	t.Run("rejects a second staple with the same name in a household", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+		insertStaple(t, database, "staple-1", "household-1", "salt")
+
+		if _, err := database.Exec(
+			`INSERT INTO staple (id, household_id, name) VALUES (?, ?, ?)`,
+			"staple-2", "household-1", "salt",
+		); err == nil {
+			t.Fatal("insert accepted a duplicate staple name in the same household")
+		}
+	})
+
+	t.Run("allows the same staple name in different households", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+		insertHousehold(t, database, "household-2", "member-2")
+		insertStaple(t, database, "staple-1", "household-1", "salt")
+
+		insertStaple(t, database, "staple-2", "household-2", "salt")
+	})
+
+	t.Run("rejects an empty or unTrimmed name", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+
+		for _, name := range []string{"", " salt", "salt ", "  "} {
+			if _, err := database.Exec(
+				`INSERT INTO staple (id, household_id, name) VALUES (?, ?, ?)`,
+				"staple-1", "household-1", name,
+			); err == nil {
+				t.Errorf("insert accepted staple name %q, want rejection", name)
+			}
+		}
+	})
+
+	t.Run("rejects a staple for an unknown household", func(t *testing.T) {
+		database := newTestDatabase(t)
+
+		if _, err := database.Exec(
+			`INSERT INTO staple (id, household_id, name) VALUES (?, ?, ?)`,
+			"staple-1", "missing-household", "salt",
+		); err == nil {
+			t.Fatal("insert accepted a staple for an unknown household")
+		}
+	})
+
+	t.Run("deleting a household cascades to its staples", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+		insertStaple(t, database, "staple-1", "household-1", "salt")
+
+		if _, err := database.Exec(`DELETE FROM household WHERE id = ?`, "household-1"); err != nil {
+			t.Fatalf("delete household: %v", err)
+		}
+
+		assertRowCount(t, database, "staple", 0)
+	})
+}
+
+func insertStaple(t *testing.T, database *sql.DB, id, householdID, name string) {
+	t.Helper()
+
+	if _, err := database.Exec(
+		`INSERT INTO staple (id, household_id, name) VALUES (?, ?, ?)`,
+		id, householdID, name,
+	); err != nil {
+		t.Fatalf("insert staple %s: %v", name, err)
+	}
+}
+
 func TestMagicLinkSchema(t *testing.T) {
 	t.Run("stores an unused link for a member", func(t *testing.T) {
 		database := newTestDatabase(t)

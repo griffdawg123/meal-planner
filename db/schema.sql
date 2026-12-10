@@ -76,6 +76,22 @@ CREATE TABLE IF NOT EXISTS preference (
         ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS staple (
+    id           TEXT PRIMARY KEY
+                      CHECK (id <> ''),
+    household_id TEXT NOT NULL
+                      CHECK (household_id <> ''),
+    name         TEXT NOT NULL
+                      CHECK (name = trim(name) AND name <> ''),
+    created_at   TEXT NOT NULL
+                      DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    UNIQUE (household_id, name),
+    FOREIGN KEY (household_id)
+        REFERENCES household (id)
+        ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS away_night (
     household_id TEXT NOT NULL
                       CHECK (household_id <> ''),

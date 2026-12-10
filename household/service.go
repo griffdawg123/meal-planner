@@ -25,6 +25,8 @@ var (
 	ErrFoundingMember = errors.New("founding household member cannot be removed")
 	// ErrPreferenceNotFound identifies an operation on a preference that does not exist in the household.
 	ErrPreferenceNotFound = errors.New("household preference not found")
+	// ErrStapleNotFound identifies an operation on a staple that does not exist in the household.
+	ErrStapleNotFound = errors.New("household staple not found")
 	// ErrPermissionDenied identifies an action the acting member is not allowed to perform, such as
 	// changing another household's data. Nothing is changed.
 	ErrPermissionDenied = errors.New("household permission denied")
