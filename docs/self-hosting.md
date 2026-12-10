@@ -217,17 +217,20 @@ docker compose start
 
 To restore, stop the container and copy the backup back into the volume. The image has no shell,
 so this uses a short-lived BusyBox container, which also gives the file back to the program's
-user. Restoring with `docker compose cp` leaves the file owned by root, and the program then
-fails with `attempt to write a readonly database`.
+user and deletes any journal left by a crash, which SQLite would otherwise replay onto the
+restored file. Restoring with `docker compose cp` leaves the file owned by root, and the program
+then fails with `attempt to write a readonly database`.
 
 ```bash
 docker compose stop
 docker run --rm --volumes-from "$(docker compose ps -aq meal-planner)" -v "$PWD:/backup:ro" \
-  busybox install -o 65532 -g 65532 -m 600 /backup/meal-planner-2026-12-10.db /data/meal-planner.db
+  busybox sh -c 'rm -f /data/meal-planner.db-journal &&
+    install -o 65532 -g 65532 -m 600 /backup/meal-planner-2026-12-10.db /data/meal-planner.db'
 docker compose start
 ```
 
 Replace `meal-planner-2026-12-10.db` with the name of your backup file in the current directory.
+Git ignores `.db` files, so a backup in the checkout can't be committed by accident.
 
 ### Other container setups
 
@@ -235,3 +238,8 @@ To run the image without Compose, or under Kubernetes, mount a volume at `/data`
 a secret file, and set `TELEGRAM_BOT_TOKEN_FILE` to the file's path inside the container. Make the
 file readable by UID 65532. Don't pass the token with `docker run -e`, because `docker inspect`
 shows it.
+
+A named Docker volume starts with the image's `/data` directory, which UID 65532 already owns. A
+host directory bind-mounted at `/data` does not, so make it writable by that user with
+`sudo chown 65532:65532` and `chmod 700`, or set `securityContext.fsGroup: 65532` on Kubernetes.
+Otherwise the program exits with `apply schema: unable to open database file (14)`.

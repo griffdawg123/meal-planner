@@ -6,3 +6,7 @@
 
 # Docker Compose secrets (see compose.yaml).
 secrets/
+
+# Databases and backups hold private household data.
+*.db
+*.db-journal
