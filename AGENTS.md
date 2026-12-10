@@ -2,7 +2,7 @@
 
 ## Repository remote and credentials
 
-The Amp project is connected directly to GitHub. In both local checkouts and Amp orbs, `origin` points to `https://github.com/griffdawg123/meal-planner`; there is no Amp-hosted mirror remote.
+The Amp project is connected directly to GitHub. `origin` must point to `https://github.com/griffdawg123/meal-planner`, and all pushes go there. The Amp-hosted mirror is retired: if a local checkout still has an `orb` remote from `dev/orb setup`, stop using it or remove it with `git remote remove orb`.
 
 Never add GitHub tokens, SSH keys, or other credentials to repository files. In an orb, use the GitHub access the orb already provides instead of configuring new credentials.
 
@@ -16,6 +16,10 @@ Orbs may commit, push feature branches to GitHub, and open pull requests.
 - Implement and verify the requested change, then commit it on the task branch.
 - Push the task branch to `origin` and open a pull request when the user asks for the work to be published.
 - Use one Git worktree, or one orb, per concurrent task.
+
+### Legacy mirror tooling
+
+`dev/orb`, `dev/backends/amp`, and `docs/orb-workflow.md` were built for the retired Amp-hosted mirror, as was the credential boundary that `docs/devloop-workflow.md` describes (orbs never touch GitHub; only the local checkout pushes). They are deprecated: do not use them for direct-GitHub orb work, and follow this file where they disagree with it.
 
 ## Sending development tasks to an orb
 
@@ -68,4 +72,14 @@ Do not commit or push directly to `main`. All work, local or in an orb, lands on
 
 ## Publishing
 
-Publish only via a feature branch and pull request (see above), never a direct push to `main`. Publishing requires the user's explicit request and must run the configured tests after rebasing onto the latest GitHub base branch.
+Publish only via a feature branch and pull request (see above), never a direct push to `main`. Publishing requires the user's explicit request.
+
+Before the first push of a branch, rebase it onto the latest `origin/main`. Once a branch is pushed, never rebase it, since that would need a force-push; to pick up newer `main` changes, merge `origin/main` into the branch instead.
+
+After rebasing or merging, and before every push, run the same gate as CI (`.github/workflows/test.yml`) and push only when all three pass:
+
+```bash
+gofmt -l .                  # must print nothing
+go vet ./...
+CGO_ENABLED=0 go test ./...
+```
