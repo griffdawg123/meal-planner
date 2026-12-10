@@ -114,7 +114,7 @@ func (p *Planner) ReviseDinner(ctx context.Context, householdID, night string, m
 	if err != nil {
 		return err
 	}
-	if blocked(meal, preferences.HardConstraints) {
+	if Blocked(meal, preferences.HardConstraints) {
 		return fmt.Errorf("%w: %q on %s", ErrHardConstraint, meal.Title, night)
 	}
 
