@@ -16,6 +16,11 @@ Issues can also be picked up, implemented, reviewed, and merged automatically. S
 
 Product definition. Implementation has not started.
 
+## Self-hosting
+
+To run the application on your own machine, follow the [self-hosting guide](docs/self-hosting.md).
+It covers prerequisites, building, database storage and backups, and secret configuration.
+
 ## Database initialization
 
 Run the application to create a SQLite database and apply the current schema:
