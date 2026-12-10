@@ -1,0 +1,7 @@
+.git
+.amp
+secrets
+*.db
+*.db-journal
+*.token
+.env

@@ -3,3 +3,6 @@
 # Secrets such as the Telegram bot token must never be committed.
 .env
 *.token
+
+# Docker Compose secrets (see compose.yaml).
+secrets/
