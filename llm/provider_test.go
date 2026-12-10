@@ -3,6 +3,8 @@ package llm_test
 import (
 	"errors"
 	"math"
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/griffdawg123/meal-planner/household"
@@ -121,4 +123,107 @@ func TestValidateIntent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChangeFor(t *testing.T) {
+	sam := household.Member{ID: "member-sam", HouseholdID: "household-1", Name: "Sam"}
+	alex := household.Member{ID: "member-alex", HouseholdID: "household-1", Name: "Alex"}
+	request := llm.IntentRequest{Message: "Alex is away Tuesday and Thursday", Sender: sam, Members: []household.Member{sam, alex}, Today: "2026-10-03"}
+
+	changes := []struct {
+		name   string
+		intent llm.Intent
+		want   household.Change
+	}{
+		{
+			"another member away on several nights, in the order given",
+			llm.Intent{Kind: llm.IntentMarkAway, MemberID: alex.ID, Nights: []string{"2026-10-08", "2026-10-06"}},
+			household.AwayNightChange{MemberID: alex.ID, Nights: []string{"2026-10-08", "2026-10-06"}},
+		},
+		{
+			"the sender away on one night",
+			llm.Intent{Kind: llm.IntentMarkAway, MemberID: sam.ID, Nights: []string{"2026-10-06"}},
+			household.AwayNightChange{MemberID: sam.ID, Nights: []string{"2026-10-06"}},
+		},
+		{
+			"a dinner replaced with what the member asked for",
+			llm.Intent{Kind: llm.IntentReplaceDinner, Nights: []string{"2026-10-09"}, Request: "something vegetarian"},
+			household.ReplacementChange{Night: "2026-10-09", Request: "something vegetarian"},
+		},
+	}
+	for _, test := range changes {
+		t.Run("maps "+test.name, func(t *testing.T) {
+			got, err := llm.ChangeFor(request, test.intent)
+			if err != nil {
+				t.Fatalf("got error %v, want %+v", err, test.want)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("got %#v, want %#v", got, test.want)
+			}
+			if err := got.Validate(); err != nil {
+				t.Fatalf("change %+v is not well formed: %v", got, err)
+			}
+		})
+	}
+
+	for _, kind := range []llm.IntentKind{llm.IntentConfirmPlan, llm.IntentUnknown} {
+		t.Run("returns no change for "+string(kind), func(t *testing.T) {
+			got, err := llm.ChangeFor(request, llm.Intent{Kind: kind})
+			if !errors.Is(err, llm.ErrNoChange) || errors.Is(err, llm.ErrInvalidResponse) {
+				t.Fatalf("got error %v, want ErrNoChange only", err)
+			}
+			if got != nil {
+				t.Fatalf("got change %#v, want none", got)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name   string
+		intent llm.Intent
+	}{
+		{"empty kind", llm.Intent{}},
+		{"unrecognized kind", llm.Intent{Kind: "add_shopping_item"}},
+		{"away member outside the household", llm.Intent{Kind: llm.IntentMarkAway, MemberID: "member-other", Nights: []string{"2026-10-06"}}},
+		{"away with no nights", llm.Intent{Kind: llm.IntentMarkAway, MemberID: alex.ID}},
+		{"away night given as a weekday", llm.Intent{Kind: llm.IntentMarkAway, MemberID: alex.ID, Nights: []string{"2026-10-06", "Tuesday"}}},
+		{"replace two nights", llm.Intent{Kind: llm.IntentReplaceDinner, Nights: []string{"2026-10-09", "2026-10-10"}, Request: "something vegetarian"}},
+		{"replace with a blank request", llm.Intent{Kind: llm.IntentReplaceDinner, Nights: []string{"2026-10-09"}, Request: " "}},
+		{"replace night that is not a calendar date", llm.Intent{Kind: llm.IntentReplaceDinner, Nights: []string{"2026-02-30"}, Request: "pasta"}},
+	}
+	for _, test := range invalid {
+		t.Run("rejects "+test.name, func(t *testing.T) {
+			got, err := llm.ChangeFor(request, test.intent)
+			if !errors.Is(err, llm.ErrInvalidResponse) || errors.Is(err, llm.ErrNoChange) {
+				t.Fatalf("got error %v, want ErrInvalidResponse only", err)
+			}
+			if got != nil {
+				t.Fatalf("got change %#v, want none", got)
+			}
+		})
+	}
+
+	t.Run("leaves its inputs unchanged and shares no memory with them", func(t *testing.T) {
+		intent := llm.Intent{Kind: llm.IntentMarkAway, MemberID: alex.ID, Nights: []string{"2026-10-06", "2026-10-08"}}
+		requestBefore := llm.IntentRequest{Message: request.Message, Sender: request.Sender, Members: slices.Clone(request.Members), Today: request.Today}
+		intentBefore := llm.Intent{Kind: intent.Kind, MemberID: intent.MemberID, Nights: slices.Clone(intent.Nights)}
+
+		got, err := llm.ChangeFor(request, intent)
+		if err != nil {
+			t.Fatalf("got error %v", err)
+		}
+		if !reflect.DeepEqual(request, requestBefore) || !reflect.DeepEqual(intent, intentBefore) {
+			t.Fatalf("inputs changed: request %+v, intent %+v", request, intent)
+		}
+
+		away := got.(household.AwayNightChange)
+		intent.Nights[0] = "2026-10-20"
+		if away.Nights[0] != "2026-10-06" {
+			t.Fatalf("editing the intent's nights changed the change to %v", away.Nights)
+		}
+		away.Nights[1] = "2026-10-21"
+		if intent.Nights[1] != "2026-10-08" {
+			t.Fatalf("editing the change's nights changed the intent to %v", intent.Nights)
+		}
+	})
 }
