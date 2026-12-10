@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -192,6 +193,33 @@ func ValidateIntent(request IntentRequest, intent Intent) error {
 		}
 	}
 	return nil
+}
+
+// ErrNoChange identifies an intent that asks for no change to household data, so ChangeFor has no
+// household.Change to return: an IntentUnknown, or an IntentConfirmPlan, which the caller applies
+// through the planning workflow's confirmation step instead.
+var ErrNoChange = errors.New("intent asks for no household change")
+
+// ChangeFor turns intent, the classified answer to request, into the one structured change it asks
+// for, which the caller passes through the permission and constraint gate before applying it. It
+// first checks intent with ValidateIntent and returns that error if it fails. An IntentMarkAway
+// becomes a household.AwayNightChange marking the member away, and an IntentReplaceDinner becomes
+// a household.ReplacementChange. Other valid intents yield ErrNoChange.
+//
+// ChangeFor only describes the change: it reads and writes no household data. The change does not
+// share memory with intent, so later edits to one never alter the other.
+func ChangeFor(request IntentRequest, intent Intent) (household.Change, error) {
+	if err := ValidateIntent(request, intent); err != nil {
+		return nil, err
+	}
+	switch intent.Kind {
+	case IntentMarkAway:
+		return household.AwayNightChange{MemberID: intent.MemberID, Nights: slices.Clone(intent.Nights)}, nil
+	case IntentReplaceDinner:
+		return household.ReplacementChange{Night: intent.Nights[0], Request: intent.Request}, nil
+	default:
+		return nil, fmt.Errorf("%w: %s", ErrNoChange, intent.Kind)
+	}
 }
 
 func hasMember(members []household.Member, id string) bool {
