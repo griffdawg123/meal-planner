@@ -152,3 +152,17 @@ every application connection must also execute `PRAGMA foreign_keys = ON`.
 The `draft_dinner` table holds the current draft dinner for each household night, keyed by
 `(household_id, night)` and replaced when that night is revised. It is deliberately minimal: it
 stores nights, not a plan entity, so there is no plan identity, status or history yet.
+
+The `model_provider` table holds a household's own OpenAI-compatible model provider: `base_url`,
+`model`, and `api_key_ref`, keyed by `household_id`. A household without a row uses the
+deployment's provider, which comes from the `MODEL_PROVIDER_*` environment variables
+(`llm.ProviderConfigFromEnv`), so a self-hoster running one household needs no row at all.
+
+`api_key_ref` stores where the API key is kept, never the key: `env:NAME` names an environment
+variable and `file:/absolute/path` names a file, such as a Docker, Kubernetes, or systemd secret.
+The `CHECK` rejects any other value, so a raw key such as `sk-...` cannot be stored by mistake, and
+a database backup never contains a model credential. The application reads the key through the
+reference each time it needs it (`llm.SecretRef.Resolve`), so rotating the key needs no restart. A
+reference is resolved on the server, so only the deployment's operator may set one; letting a
+household member choose it would let them read any variable or file the program can. The row
+cascades on household deletion.

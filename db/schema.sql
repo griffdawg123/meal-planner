@@ -297,4 +297,23 @@ CREATE TABLE IF NOT EXISTS draft_dinner (
         ON DELETE CASCADE
 ) WITHOUT ROWID;
 
+-- A household's own OpenAI-compatible model provider, overriding the deployment's.
+-- api_key_ref names where the API key is kept, never the key itself.
+CREATE TABLE IF NOT EXISTS model_provider (
+    household_id TEXT NOT NULL PRIMARY KEY
+                      CHECK (household_id <> ''),
+    base_url     TEXT NOT NULL
+                      CHECK (base_url = trim(base_url) AND base_url <> ''),
+    model        TEXT NOT NULL
+                      CHECK (model = trim(model) AND model <> ''),
+    api_key_ref  TEXT NOT NULL
+                      CHECK (api_key_ref GLOB 'env:?*' OR api_key_ref GLOB 'file:/?*'),
+    updated_at   TEXT NOT NULL
+                      DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    FOREIGN KEY (household_id)
+        REFERENCES household (id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
 COMMIT;
