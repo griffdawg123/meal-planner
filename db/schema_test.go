@@ -1048,3 +1048,58 @@ func TestMemberForeignKeyIndexes(t *testing.T) {
 		}
 	}
 }
+
+func TestModelProviderSchema(t *testing.T) {
+	insert := func(database *sql.DB, householdID, apiKeyRef string) error {
+		_, err := database.Exec(`
+			INSERT INTO model_provider (household_id, base_url, model, api_key_ref)
+			VALUES (?, ?, ?, ?)
+		`, householdID, "https://api.openai.com/v1", "gpt-4o-mini", apiKeyRef)
+		return err
+	}
+
+	t.Run("stores only a reference to the API key", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+
+		for _, ref := range []string{"env:MODEL_PROVIDER_API_KEY", "file:/run/secrets/model-api-key"} {
+			if _, err := database.Exec(`DELETE FROM model_provider`); err != nil {
+				t.Fatalf("clear model providers: %v", err)
+			}
+			if err := insert(database, "household-1", ref); err != nil {
+				t.Errorf("insert reference %q: %v", ref, err)
+			}
+		}
+		for _, ref := range []string{"sk-proj-abc123", "env:", "file:relative/key", ""} {
+			if err := insert(database, "household-1", ref); err == nil {
+				t.Errorf("accepted %q as an API key reference", ref)
+			}
+		}
+	})
+
+	t.Run("rejects a household that does not exist", func(t *testing.T) {
+		database := newTestDatabase(t)
+		if err := insert(database, "household-1", "env:KEY"); err == nil {
+			t.Fatal("accepted a model provider for a household that does not exist")
+		}
+	})
+
+	t.Run("deleting a household deletes its model provider", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+		if err := insert(database, "household-1", "env:KEY"); err != nil {
+			t.Fatalf("insert model provider: %v", err)
+		}
+		if _, err := database.Exec(`DELETE FROM household WHERE id = ?`, "household-1"); err != nil {
+			t.Fatalf("delete household: %v", err)
+		}
+
+		var remaining int
+		if err := database.QueryRow(`SELECT count(*) FROM model_provider`).Scan(&remaining); err != nil {
+			t.Fatalf("count model providers: %v", err)
+		}
+		if remaining != 0 {
+			t.Fatalf("model providers remaining: got %d, want 0", remaining)
+		}
+	})
+}
