@@ -48,8 +48,15 @@ func (p *Planner) ValidateRevisionsWith(validate func(DraftDinner) error) {
 
 // CreateDraftPlan resolves the household's preferences for each night, chooses a dinner per night as
 // PlanDinners does, replaces the household's stored draft dinners with exactly this draft's dinners, and publishes
-// the draft to every subscriber. Nothing is stored or published if a draft cannot be planned. If a subscriber fails, the draft is still returned along with the failure.
+// the draft to every subscriber. Duplicate nights are rejected with ErrInvalidInput. Nothing is stored or published if a draft cannot be planned. If a subscriber fails, the draft is still returned along with the failure.
 func (p *Planner) CreateDraftPlan(ctx context.Context, householdID string, nights []string, candidates, recent []Meal) ([]Meal, error) {
+	seen := make(map[string]struct{}, len(nights))
+	for _, night := range nights {
+		if _, dup := seen[night]; dup {
+			return nil, fmt.Errorf("%w: duplicate night %q", ErrInvalidInput, night)
+		}
+		seen[night] = struct{}{}
+	}
 	preferences := make([]NightPreferences, 0, len(nights))
 	for _, night := range nights {
 		resolved, err := p.households.NightPreferences(ctx, householdID, night)
