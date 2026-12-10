@@ -1,0 +1,201 @@
+# Self-hosting
+
+Meal Planner runs as one program with one SQLite file and one optional secret, the Telegram bot
+token. Everything it stores stays on the machine you run it on. Nothing is sent anywhere except
+to Telegram, and only once you configure a bot.
+
+This guide covers what the application can do today. It has no web interface or HTTP listener
+yet, and it does not use a language model yet. When those features arrive, this guide will cover
+their settings too.
+
+## Prerequisites
+
+- **Go 1.27.1 or newer** to build the program. [`go.mod`](../go.mod) pins the version.
+- **No C compiler.** The SQLite driver is pure Go, so `CGO_ENABLED=0` builds a single static
+  binary. CI builds and tests the project that way.
+- **No database server.** SQLite is built into the binary.
+- **Outbound HTTPS to `api.telegram.org`**, only if you run the Telegram bot. The bot uses long
+  polling, so you need no public URL, inbound port, domain name, or TLS certificate.
+- **A Telegram bot token** from [@BotFather](https://t.me/BotFather), only if you run the bot.
+
+## Build
+
+```bash
+CGO_ENABLED=0 go build -o meal-planner ./cmd/meal-planner
+```
+
+Copy the `meal-planner` binary to the machine that will run it, such as `/usr/local/bin`. You can
+cross-compile for another platform with `GOOS` and `GOARCH`, for example `GOOS=linux GOARCH=arm64`
+for a Raspberry Pi.
+
+## Configuration
+
+The program takes one flag and two environment variables. It reads no configuration file.
+
+| Setting | Purpose | Default |
+| --- | --- | --- |
+| `-db PATH` | SQLite database file | `meal-planner.db` in the working directory |
+| `TELEGRAM_BOT_TOKEN` | Bot token itself | unset |
+| `TELEGRAM_BOT_TOKEN_FILE` | Path to a file containing the bot token | unset |
+
+Set at most one of the two token variables. The program writes its log to standard error.
+
+## Storage
+
+### One file holds all household data
+
+The `-db` file holds every household, member, preference, attendance record, draft dinner, and
+login record. Back up this file and you have backed up the application. The program also needs no
+other writable directory.
+
+A relative `-db` path is resolved against the working directory, so a service manager that starts
+the program somewhere else creates a second, empty database without warning. **Always pass an
+absolute path in a service.**
+
+### Create the directory first
+
+The program creates the database file, but not its parent directory. If the directory is missing,
+it exits with `apply schema: unable to open database file (14)`. Create the directory and give
+the user that runs the program write access to it. SQLite writes a temporary `-journal` file next
+to the database during each write, so the program needs write access to the directory, not only
+to the file.
+
+### Keep the file private
+
+The database holds private household data, such as allergies and who is home on which nights.
+It also holds hashes of login and Telegram linking codes. The program creates the file with the
+permissions your umask allows, which is usually readable by every user on the machine. Run the
+program with `umask 077`, or `UMask=0077` under systemd, so only its own user can read the file.
+For a file you already have, run `chmod 600` on it.
+
+### The schema upgrades itself
+
+Every start applies the current schema. This creates the tables in a new file and adds new tables,
+indexes, and rules to an existing one. You do not run a separate migration step after an upgrade,
+but **back up the file before upgrading**, because the schema can change existing data. For
+example, one upgrade deletes login links that break newer rules, which only forces those members
+to request a new link.
+
+### Back up while running or while stopped
+
+Use SQLite's online backup, which copies a consistent snapshot even while the program is writing:
+
+```bash
+sqlite3 /var/lib/meal-planner/meal-planner.db ".backup '/backups/meal-planner-$(date +%F).db'"
+```
+
+Alternatively, stop the program and copy the database file. Don't copy the file while the
+program runs: a copy taken during a write can be corrupt. Backups contain the same private data as
+the database, so store them with the same restricted permissions.
+
+To restore, stop the program, replace the database file with the backup, and start it again.
+
+### Run one copy at a time
+
+Run one process per database file. Telegram also allows only one process to poll with a bot
+token. If a second copy polls, Telegram reports a conflict, and the program exits with an
+explanation instead of retrying.
+
+## Secrets
+
+### The Telegram bot token is the only secret today
+
+The token lets anyone who has it read and send messages as your bot. The program reads it at
+startup, keeps it in memory, and never writes it to the database or the log. Keep it out of
+committed files, shell history, and process listings.
+
+The program reads the token from one of these two variables:
+
+- `TELEGRAM_BOT_TOKEN_FILE` names a file that contains the token. **Use this one.** It works
+  with systemd credentials, Docker and Kubernetes secrets, and plain files with `chmod 600`, and
+  it keeps the token out of the program's environment, which other tools and child processes can
+  see.
+- `TELEGRAM_BOT_TOKEN` holds the token itself. This is fine for trying the program out in your
+  own shell.
+
+The program trims whitespace around the token, so a trailing newline in the file is fine.
+
+### What happens for each token setting
+
+| Token setting | Result |
+| --- | --- |
+| Neither variable set | Initializes the database, logs `telegram bot not started`, exits with status 0 |
+| File exists but is empty | Same as neither set |
+| Both variables set | Exits with status 1 |
+| File does not exist or cannot be read | Exits with status 1 |
+| Telegram rejects the token | Exits with status 1, saying the token was rejected |
+| Valid token | Logs `telegram bot connected: @yourbot` and runs until stopped |
+
+An unset token exits with status 0 on purpose, so a service manager that restarts on failure
+doesn't restart the program in a loop. To confirm the bot works, message it `/ping` and it replies
+`pong`.
+
+To rotate the token, revoke it in @BotFather, write the new token to the secret file, and restart
+the program.
+
+### Model provider credentials are not used yet
+
+The [product specification](product-spec.md#model-providers) plans a model provider API key,
+also stored as a secret. The program does not read one yet, so you don't need one to run it.
+
+## Example: systemd service
+
+This unit runs the program under a dynamically allocated user, keeps the database in
+`/var/lib/meal-planner`, and passes the token as a systemd credential. The credential file is
+readable only by root on disk, and systemd gives the service a private copy at startup.
+
+1. Install the binary at `/usr/local/bin/meal-planner`.
+2. Store the token where only root can read it:
+
+   ```bash
+   sudo install -d -m 700 /etc/meal-planner
+   sudo install -m 600 /dev/stdin /etc/meal-planner/telegram-bot-token
+   ```
+
+   Paste the token, press Enter, then press Ctrl-D. Reading from standard input keeps the token
+   out of your shell history.
+
+3. Create `/etc/systemd/system/meal-planner.service`:
+
+   ```ini
+   [Unit]
+   Description=Meal Planner
+   Wants=network-online.target
+   After=network-online.target
+
+   [Service]
+   ExecStart=/usr/local/bin/meal-planner -db /var/lib/meal-planner/meal-planner.db
+   DynamicUser=yes
+   StateDirectory=meal-planner
+   UMask=0077
+   LoadCredential=telegram-bot-token:/etc/meal-planner/telegram-bot-token
+   Environment=TELEGRAM_BOT_TOKEN_FILE=%d/telegram-bot-token
+   Restart=on-failure
+   RestartSec=10
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   `StateDirectory=` creates `/var/lib/meal-planner` and gives the service user ownership of it.
+   `%d` expands to the service's private credentials directory.
+
+4. Start it and check the log:
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now meal-planner
+   journalctl -u meal-planner -f
+   ```
+
+## Example: containers
+
+The project does not publish a container image yet. If you build your own, mount a volume for the
+database directory, pass `-db` with a path inside that volume, and mount the token as a secret
+file. Docker and Kubernetes both place secrets in files, for example under `/run/secrets/`:
+
+```bash
+TELEGRAM_BOT_TOKEN_FILE=/run/secrets/telegram-bot-token
+```
+
+Don't pass the token with `docker run -e`, because `docker inspect` shows it.
