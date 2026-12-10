@@ -1,0 +1,189 @@
+// Package llm defines the language-model work the meal planner relies on, independently of any one
+// model provider. Each provider adapter, such as an OpenAI-compatible or Anthropic adapter,
+// implements Provider and owns only its prompts and wire format. Everything the application must
+// be able to trust is checked here instead, by ValidateRecipe and ValidateIntent, so swapping
+// adapters never changes what counts as a usable answer.
+//
+// A model's answer is a proposal, not a decision. Callers still apply permission checks, hard
+// dietary constraints, and confirmation state through the household and telegram packages.
+package llm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/griffdawg123/meal-planner/household"
+)
+
+// ErrInvalidResponse identifies a provider answer that does not meet the contract of the operation
+// that returned it. Adapters do not return it themselves; ValidateRecipe and ValidateIntent do.
+var ErrInvalidResponse = errors.New("invalid model response")
+
+// Provider is the work every model provider adapter performs. An adapter turns each request into a
+// prompt for its provider and parses the reply into the result type, returning an error when the
+// provider cannot be reached or its reply cannot be parsed. Callers check a successful result with
+// the matching Validate function before using it.
+type Provider interface {
+	// GenerateRecipe writes an exact recipe for a dinner in a confirmed plan.
+	GenerateRecipe(ctx context.Context, request RecipeRequest) (Recipe, error)
+	// ClassifyIntent reads a household member's chat message and says which change it asks for.
+	ClassifyIntent(ctx context.Context, request IntentRequest) (Intent, error)
+}
+
+// RecipeRequest asks for a recipe for one dinner, cooked for the members eating it.
+type RecipeRequest struct {
+	Dinner household.DraftDinner
+	// Portions is the number of servings the recipe must make, normally the number of members
+	// eating that night.
+	Portions int
+	// HardConstraints must all be honored, and SoftPreferences should be favored by weight. They
+	// are the night's resolved preferences from household.Service.NightPreferences.
+	HardConstraints []household.Preference
+	SoftPreferences []household.WeightedPreference
+}
+
+// Recipe is a complete recipe: what to buy, how much, and how to cook it.
+type Recipe struct {
+	Title       string
+	Portions    int
+	Ingredients []Ingredient
+	// Steps are the cooking instructions, in order.
+	Steps []string
+}
+
+// Ingredient is one line of a recipe's ingredient list, such as 400 g of rice or 2 eggs. Unit is
+// empty for counted ingredients.
+type Ingredient struct {
+	Name     string
+	Quantity float64
+	Unit     string
+}
+
+// IntentKind names a change a chat message can ask for. Each kind other than IntentUnknown
+// corresponds to a command the telegram package applies.
+type IntentKind string
+
+const (
+	// IntentMarkAway records that a member is away on Intent.Nights.
+	IntentMarkAway IntentKind = "mark_away"
+	// IntentReplaceDinner replaces the dinner on the single night in Intent.Nights with one matching
+	// Intent.Request, such as "something vegetarian".
+	IntentReplaceDinner IntentKind = "replace_dinner"
+	// IntentConfirmPlan confirms the household's draft plan.
+	IntentConfirmPlan IntentKind = "confirm_plan"
+	// IntentUnknown is a message that asks for none of the other changes.
+	IntentUnknown IntentKind = "unknown"
+)
+
+// IntentRequest is a chat message to classify, with what the model needs to resolve who and which
+// nights it refers to.
+type IntentRequest struct {
+	Message string
+	// Sender is the member who wrote Message, so "I" can be resolved. It is also in Members.
+	Sender household.Member
+	// Members are the sender's household's members, so a name in Message can be resolved to an ID.
+	Members []household.Member
+	// Today is the current YYYY-MM-DD date in the household's timezone, so a day such as "Tuesday"
+	// can be resolved to a date.
+	Today string
+}
+
+// Intent is the change a chat message asks for. Which fields are set depends on Kind.
+type Intent struct {
+	Kind IntentKind
+	// MemberID is the member an IntentMarkAway is about, one of the request's Members.
+	MemberID string
+	// Nights are YYYY-MM-DD dates: the nights away for IntentMarkAway, or the one night to replace
+	// for IntentReplaceDinner.
+	Nights []string
+	// Request is what an IntentReplaceDinner asks for instead, in the member's words.
+	Request string
+}
+
+// ValidateRecipe reports whether recipe is a usable answer to request: it has a title, makes the
+// requested number of portions, and has at least one ingredient and one step, every ingredient
+// named with a positive quantity and every step non-blank. Otherwise it returns an error wrapping
+// ErrInvalidResponse that says what is wrong.
+//
+// It checks the recipe's shape only. Whether the recipe honors the household's hard constraints is
+// enforced by the planning workflow, which owns those rules.
+func ValidateRecipe(request RecipeRequest, recipe Recipe) error {
+	if strings.TrimSpace(recipe.Title) == "" {
+		return invalid("recipe has no title")
+	}
+	if recipe.Portions != request.Portions {
+		return invalid("recipe makes %d portions, want %d", recipe.Portions, request.Portions)
+	}
+	if len(recipe.Ingredients) == 0 {
+		return invalid("recipe has no ingredients")
+	}
+	for i, ingredient := range recipe.Ingredients {
+		if strings.TrimSpace(ingredient.Name) == "" {
+			return invalid("ingredient %d has no name", i+1)
+		}
+		if !(ingredient.Quantity > 0) {
+			return invalid("ingredient %q has quantity %v, want a positive amount", ingredient.Name, ingredient.Quantity)
+		}
+	}
+	if len(recipe.Steps) == 0 {
+		return invalid("recipe has no steps")
+	}
+	for i, step := range recipe.Steps {
+		if strings.TrimSpace(step) == "" {
+			return invalid("step %d is blank", i+1)
+		}
+	}
+	return nil
+}
+
+// ValidateIntent reports whether intent is a usable answer to request. Its kind must be one of the
+// IntentKind constants. An IntentMarkAway must name one of the request's members and at least one
+// night; an IntentReplaceDinner must name exactly one night and say what to replace the dinner
+// with. Every night must be a YYYY-MM-DD date. Otherwise it returns an error wrapping
+// ErrInvalidResponse that says what is wrong.
+//
+// A valid intent is not yet permitted: the command that applies it still authorizes the member and
+// checks the household's constraints.
+func ValidateIntent(request IntentRequest, intent Intent) error {
+	switch intent.Kind {
+	case IntentMarkAway:
+		if !hasMember(request.Members, intent.MemberID) {
+			return invalid("away intent names member %q, who is not in the household", intent.MemberID)
+		}
+		if len(intent.Nights) == 0 {
+			return invalid("away intent names no nights")
+		}
+	case IntentReplaceDinner:
+		if len(intent.Nights) != 1 {
+			return invalid("replace intent names %d nights, want 1", len(intent.Nights))
+		}
+		if strings.TrimSpace(intent.Request) == "" {
+			return invalid("replace intent does not say what to replace the dinner with")
+		}
+	case IntentConfirmPlan, IntentUnknown:
+	default:
+		return invalid("unknown intent kind %q", intent.Kind)
+	}
+	for _, night := range intent.Nights {
+		if _, err := time.Parse(time.DateOnly, night); err != nil {
+			return invalid("night %q is not a YYYY-MM-DD date", night)
+		}
+	}
+	return nil
+}
+
+func hasMember(members []household.Member, id string) bool {
+	for _, member := range members {
+		if member.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func invalid(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalidResponse, fmt.Sprintf(format, args...))
+}
