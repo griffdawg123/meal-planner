@@ -147,6 +147,46 @@ func (s *Service) CreateHousehold(ctx context.Context, name, timezone, creatorNa
 	return household, nil
 }
 
+// DeleteHousehold permanently removes a household and all of its data, including members,
+// preferences, staples, away nights, draft dinners, model provider configuration, and linked
+// web/Telegram identities, sessions, magic links, and link codes.
+func (s *Service) DeleteHousehold(ctx context.Context, householdID string) error {
+	tx, err := s.database.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%w: begin household deletion: %v", ErrInternal, err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM telegram_link_attempt
+		WHERE telegram_user_id IN (
+			SELECT ti.telegram_user_id
+			FROM telegram_identity ti
+			JOIN member m ON m.id = ti.member_id
+			WHERE m.household_id = ?
+		)
+	`, householdID); err != nil {
+		return fmt.Errorf("%w: delete telegram link attempts: %v", ErrInternal, err)
+	}
+
+	result, err := tx.ExecContext(ctx, `DELETE FROM household WHERE id = ?`, householdID)
+	if err != nil {
+		return fmt.Errorf("%w: delete household: %v", ErrInternal, err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("%w: inspect household deletion: %v", ErrInternal, err)
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("%w: %q", ErrHouseholdNotFound, householdID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: commit household deletion: %v", ErrInternal, err)
+	}
+	return nil
+}
+
 // AddMember adds a member to an existing household.
 func (s *Service) AddMember(ctx context.Context, householdID, name string) (Member, error) {
 	name = strings.TrimSpace(name)
