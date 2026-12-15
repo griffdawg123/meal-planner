@@ -331,6 +331,101 @@ body {
   box-shadow: 0 0 0 3px rgba(31, 111, 235, 0.15);
 }
 
+.provider-panel {
+  padding: 1rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.provider-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.provider-panel h2 {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.provider-status {
+  font-size: 0.825rem;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.25rem 0.7rem;
+}
+
+.provider-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.provider-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.65rem;
+}
+
+.provider-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.provider-field-wide {
+  grid-column: 1 / -1;
+}
+
+.provider-field label {
+  font-size: 0.825rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.provider-field input,
+.provider-field select {
+  width: 100%;
+  padding: 0.55rem 0.75rem;
+  font-size: 0.9rem;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.provider-field input:focus,
+.provider-field select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(31, 111, 235, 0.15);
+}
+
+.provider-help {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.provider-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .message-list {
   flex: 1;
   overflow-y: auto;
@@ -401,12 +496,17 @@ body {
   .chat-header,
   .chat-composer,
   .message-list,
-  .members-panel {
+  .members-panel,
+  .provider-panel {
     padding-left: 1rem;
     padding-right: 1rem;
   }
 
   .invite-fields {
     flex-direction: column;
+  }
+
+  .provider-grid {
+    grid-template-columns: 1fr;
   }
 }

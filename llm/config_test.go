@@ -237,6 +237,75 @@ func TestProviderConfigs(t *testing.T) {
 			t.Fatal("save accepted a household that does not exist")
 		}
 	})
+
+	t.Run("LookupForHousehold reports none, deployment, and household sources", func(t *testing.T) {
+		database, first, second := newHouseholds(t)
+
+		noDefault := llm.NewProviderConfigs(database, nil)
+		cfg, source, err := noDefault.LookupForHousehold(ctx, first)
+		if err != nil || source != llm.ProviderSourceNone || cfg != (llm.ProviderConfig{}) {
+			t.Fatalf("none lookup: got %+v, %q, %v; want empty, %q, nil", cfg, source, err, llm.ProviderSourceNone)
+		}
+
+		withDefault := llm.NewProviderConfigs(database, &deployment)
+		cfg, source, err = withDefault.LookupForHousehold(ctx, first)
+		if err != nil || source != llm.ProviderSourceDeployment || cfg != deployment {
+			t.Fatalf("deployment lookup: got %+v, %q, %v; want %+v, %q, nil", cfg, source, err, deployment, llm.ProviderSourceDeployment)
+		}
+
+		anthropicCfg := llm.ProviderConfig{
+			Provider: "anthropic",
+			BaseURL:  "https://api.anthropic.com/v1",
+			Model:    "claude-sonnet-4-20250514",
+			APIKey:   "env:HOUSEHOLD_ANTHROPIC_KEY",
+		}
+		if err := withDefault.Save(ctx, first, anthropicCfg); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+
+		cfg, source, err = withDefault.LookupForHousehold(ctx, first)
+		if err != nil || source != llm.ProviderSourceHousehold || cfg != anthropicCfg {
+			t.Fatalf("household lookup: got %+v, %q, %v; want %+v, %q, nil", cfg, source, err, anthropicCfg, llm.ProviderSourceHousehold)
+		}
+
+		cfg, source, err = withDefault.LookupForHousehold(ctx, second)
+		if err != nil || source != llm.ProviderSourceDeployment || cfg != deployment {
+			t.Fatalf("other household lookup: got %+v, %q, %v; want %+v, %q, nil", cfg, source, err, deployment, llm.ProviderSourceDeployment)
+		}
+	})
+
+	t.Run("Delete removes household override, reverts to deployment or none, and is idempotent", func(t *testing.T) {
+		database, first, _ := newHouseholds(t)
+		withDefault := llm.NewProviderConfigs(database, &deployment)
+
+		// Idempotent when no row exists.
+		if err := withDefault.Delete(ctx, first); err != nil {
+			t.Fatalf("delete when empty: %v", err)
+		}
+
+		if err := withDefault.Save(ctx, first, own); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+		if err := withDefault.Delete(ctx, first); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+
+		cfg, source, err := withDefault.LookupForHousehold(ctx, first)
+		if err != nil || source != llm.ProviderSourceDeployment || cfg != deployment {
+			t.Fatalf("after delete with deployment: got %+v, %q, %v; want %+v, %q, nil", cfg, source, err, deployment, llm.ProviderSourceDeployment)
+		}
+
+		noDefault := llm.NewProviderConfigs(database, nil)
+		cfg, source, err = noDefault.LookupForHousehold(ctx, first)
+		if err != nil || source != llm.ProviderSourceNone || cfg != (llm.ProviderConfig{}) {
+			t.Fatalf("after delete without deployment: got %+v, %q, %v; want empty, %q, nil", cfg, source, err, llm.ProviderSourceNone)
+		}
+
+		// Idempotent on second delete.
+		if err := noDefault.Delete(ctx, first); err != nil {
+			t.Fatalf("second delete: %v", err)
+		}
+	})
 }
 
 func writeSecret(t *testing.T, content string) string {

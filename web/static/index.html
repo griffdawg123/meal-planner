@@ -99,10 +99,67 @@
           </div>
         </div>
         <div class="header-actions">
+          <button id="provider-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="provider-panel">Model</button>
           <button id="members-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="members-panel">Members</button>
           <button id="logout-btn" type="button" class="btn-secondary">Sign out</button>
         </div>
       </header>
+
+      <section id="provider-panel" class="provider-panel hidden" aria-label="Model provider">
+        <div class="provider-header">
+          <h2>Model provider</h2>
+          <span id="provider-status" class="provider-status">Not configured</span>
+        </div>
+        <form id="provider-form" class="provider-form" novalidate>
+          <div class="provider-grid">
+            <div class="provider-field">
+              <label for="provider-select">Provider</label>
+              <select id="provider-select" name="provider">
+                <option value="openai">OpenAI</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="custom">Custom (OpenAI-compatible)</option>
+              </select>
+            </div>
+            <div class="provider-field">
+              <label for="provider-model">Model</label>
+              <input
+                id="provider-model"
+                name="model"
+                type="text"
+                placeholder="gpt-4o-mini"
+                required
+              >
+            </div>
+            <div class="provider-field provider-field-wide">
+              <label for="provider-base-url">Base URL</label>
+              <input
+                id="provider-base-url"
+                name="base_url"
+                type="url"
+                placeholder="https://api.openai.com/v1"
+                required
+              >
+            </div>
+            <div class="provider-field provider-field-wide">
+              <label for="provider-api-key-ref">API key reference</label>
+              <input
+                id="provider-api-key-ref"
+                name="api_key_ref"
+                type="text"
+                placeholder="env:OPENAI_API_KEY or file:/path/to/key"
+                required
+              >
+              <p class="provider-help">Reference an environment variable or file path; raw API keys are never stored.</p>
+            </div>
+          </div>
+          <div class="provider-actions">
+            <button id="provider-submit" type="submit" class="btn-primary">Save</button>
+            <button id="provider-reset" type="button" class="btn-secondary hidden">Reset to default</button>
+          </div>
+          <p id="provider-feedback" class="feedback" role="status" aria-live="polite"></p>
+        </form>
+      </section>
 
       <section id="members-panel" class="members-panel hidden" aria-label="Household members">
         <div class="members-section">

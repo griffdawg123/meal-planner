@@ -8,14 +8,16 @@ type AuthStyle string
 const (
 	// AuthBearer sends the API key in the "Authorization: Bearer <key>" header.
 	AuthBearer AuthStyle = "bearer"
+	// AuthAnthropicKey sends the API key in the "x-api-key: <key>" header.
+	AuthAnthropicKey AuthStyle = "x-api-key"
 )
 
-// ProviderPreset pre-fills the base URL and auth style for a common OpenAI-compatible provider so
+// ProviderPreset pre-fills the base URL and auth style for a common model provider so
 // callers only need to supply a model and an API key reference.
 type ProviderPreset struct {
 	// Name identifies the preset, such as "openai".
 	Name string
-	// BaseURL is the provider's OpenAI-compatible API root.
+	// BaseURL is the provider's API root.
 	BaseURL string
 	// AuthStyle is how the provider expects the API key to be sent.
 	AuthStyle AuthStyle
@@ -35,6 +37,13 @@ var OpenRouterPreset = ProviderPreset{
 	AuthStyle: AuthBearer,
 }
 
+// AnthropicPreset configures the Anthropic Messages API with its standard base URL and x-api-key auth.
+var AnthropicPreset = ProviderPreset{
+	Name:      "anthropic",
+	BaseURL:   "https://api.anthropic.com/v1",
+	AuthStyle: AuthAnthropicKey,
+}
+
 // Preset returns the built-in provider preset with the given name (case-insensitive).
 func Preset(name string) (ProviderPreset, bool) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
@@ -42,6 +51,8 @@ func Preset(name string) (ProviderPreset, bool) {
 		return OpenAIPreset, true
 	case OpenRouterPreset.Name:
 		return OpenRouterPreset, true
+	case AnthropicPreset.Name:
+		return AnthropicPreset, true
 	default:
 		return ProviderPreset{}, false
 	}
@@ -52,9 +63,10 @@ func Preset(name string) (ProviderPreset, bool) {
 // API key; otherwise Config returns an error wrapping ErrInvalidProviderConfig.
 func (preset ProviderPreset) Config(model string, apiKey SecretRef) (ProviderConfig, error) {
 	config := ProviderConfig{
-		BaseURL: preset.BaseURL,
-		Model:   model,
-		APIKey:  apiKey,
+		Provider: preset.Name,
+		BaseURL:  preset.BaseURL,
+		Model:    model,
+		APIKey:   apiKey,
 	}
 	if err := config.Validate(); err != nil {
 		return ProviderConfig{}, err

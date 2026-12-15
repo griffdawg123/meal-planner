@@ -29,7 +29,26 @@
   const inviteEmailInput = document.getElementById("invite-email");
   const inviteSubmit = document.getElementById("invite-submit");
   const inviteFeedback = document.getElementById("invite-feedback");
+  const providerBtn = document.getElementById("provider-btn");
+  const providerPanel = document.getElementById("provider-panel");
+  const providerStatus = document.getElementById("provider-status");
+  const providerForm = document.getElementById("provider-form");
+  const providerSelect = document.getElementById("provider-select");
+  const providerBaseUrlInput = document.getElementById("provider-base-url");
+  const providerModelInput = document.getElementById("provider-model");
+  const providerApiKeyRefInput = document.getElementById("provider-api-key-ref");
+  const providerSubmit = document.getElementById("provider-submit");
+  const providerReset = document.getElementById("provider-reset");
+  const providerFeedback = document.getElementById("provider-feedback");
   const logoutBtn = document.getElementById("logout-btn");
+
+  const defaultPresetBaseURLs = {
+    openai: "https://api.openai.com/v1",
+    openrouter: "https://openrouter.ai/api/v1",
+    anthropic: "https://api.anthropic.com/v1",
+    custom: "",
+  };
+  let presetBaseURLs = { ...defaultPresetBaseURLs };
 
   function detectTimezone() {
     try {
@@ -60,10 +79,18 @@
     inviteFeedback.className = "feedback";
   }
 
+  function closeProviderPanel() {
+    providerPanel.classList.add("hidden");
+    providerBtn.setAttribute("aria-expanded", "false");
+    providerFeedback.textContent = "";
+    providerFeedback.className = "feedback";
+  }
+
   function showSignIn() {
     chatView.classList.add("hidden");
     signinView.classList.remove("hidden");
     closeMembersPanel();
+    closeProviderPanel();
     clearMessages();
   }
 
@@ -287,10 +314,185 @@
 
   membersBtn.addEventListener("click", () => {
     const opening = membersPanel.classList.contains("hidden");
+    if (opening) {
+      closeProviderPanel();
+    }
     membersPanel.classList.toggle("hidden", !opening);
     membersBtn.setAttribute("aria-expanded", String(opening));
     if (opening) {
       loadMembers();
+    }
+  });
+
+  function renderProvider(data) {
+    if (Array.isArray(data.presets) && data.presets.length > 0) {
+      const nextMap = {};
+      providerSelect.innerHTML = "";
+      data.presets.forEach((p) => {
+        nextMap[p.name] = p.base_url || "";
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.label || p.name;
+        providerSelect.appendChild(opt);
+      });
+      presetBaseURLs = nextMap;
+    }
+
+    const source = data.source || "none";
+    const summaryParts = [];
+    if (data.provider) {
+      summaryParts.push(data.provider);
+    }
+    if (data.model) {
+      summaryParts.push(data.model);
+    }
+    const detail = summaryParts.length > 0 ? " (" + summaryParts.join(" · ") + ")" : "";
+
+    if (source === "household") {
+      providerStatus.textContent = "Active — Household" + detail;
+      providerReset.classList.remove("hidden");
+    } else if (source === "deployment") {
+      providerStatus.textContent = "Active — Deployment default" + detail;
+      providerReset.classList.add("hidden");
+    } else {
+      providerStatus.textContent = "Not configured";
+      providerReset.classList.add("hidden");
+    }
+
+    const selectedProvider = data.provider || "openai";
+    if (Object.prototype.hasOwnProperty.call(presetBaseURLs, selectedProvider)) {
+      providerSelect.value = selectedProvider;
+    } else {
+      providerSelect.value = "custom";
+    }
+    providerBaseUrlInput.value = data.base_url || presetBaseURLs[providerSelect.value] || "";
+    providerModelInput.value = data.model || "";
+    providerApiKeyRefInput.value = data.api_key_ref || "";
+  }
+
+  async function loadProvider() {
+    try {
+      const res = await fetch("/api/provider", { credentials: "same-origin" });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        providerFeedback.textContent = data.error || "Could not load model provider.";
+        providerFeedback.className = "feedback error";
+        return;
+      }
+      const data = await res.json();
+      renderProvider(data);
+    } catch {
+      providerFeedback.textContent = "Network error. Please try again.";
+      providerFeedback.className = "feedback error";
+    }
+  }
+
+  providerBtn.addEventListener("click", () => {
+    const opening = providerPanel.classList.contains("hidden");
+    if (opening) {
+      closeMembersPanel();
+    }
+    providerPanel.classList.toggle("hidden", !opening);
+    providerBtn.setAttribute("aria-expanded", String(opening));
+    if (opening) {
+      providerFeedback.textContent = "";
+      providerFeedback.className = "feedback";
+      loadProvider();
+    }
+  });
+
+  providerSelect.addEventListener("change", () => {
+    const presetURL = presetBaseURLs[providerSelect.value];
+    if (typeof presetURL === "string") {
+      providerBaseUrlInput.value = presetURL;
+    }
+  });
+
+  providerForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    providerFeedback.textContent = "";
+    providerFeedback.className = "feedback";
+
+    const provider = providerSelect.value;
+    const base_url = providerBaseUrlInput.value.trim();
+    const model = providerModelInput.value.trim();
+    const api_key_ref = providerApiKeyRefInput.value.trim();
+
+    if (!model) {
+      providerFeedback.textContent = "Please enter a model name.";
+      providerFeedback.classList.add("error");
+      return;
+    }
+    if (!api_key_ref) {
+      providerFeedback.textContent = "Please enter an API key reference.";
+      providerFeedback.classList.add("error");
+      return;
+    }
+
+    providerSubmit.disabled = true;
+    providerReset.disabled = true;
+    try {
+      const res = await fetch("/api/provider", {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, base_url, model, api_key_ref }),
+      });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        providerFeedback.textContent = data.error || "Could not save model provider.";
+        providerFeedback.classList.add("error");
+      } else {
+        renderProvider(data);
+        providerFeedback.textContent = "Household model provider saved.";
+        providerFeedback.classList.add("success");
+      }
+    } catch {
+      providerFeedback.textContent = "Network error. Please try again.";
+      providerFeedback.classList.add("error");
+    } finally {
+      providerSubmit.disabled = false;
+      providerReset.disabled = false;
+    }
+  });
+
+  providerReset.addEventListener("click", async () => {
+    providerFeedback.textContent = "";
+    providerFeedback.className = "feedback";
+    providerSubmit.disabled = true;
+    providerReset.disabled = true;
+    try {
+      const res = await fetch("/api/provider", {
+        method: "DELETE",
+        credentials: "same-origin",
+      });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        providerFeedback.textContent = data.error || "Could not reset model provider.";
+        providerFeedback.classList.add("error");
+      } else {
+        renderProvider(data);
+        providerFeedback.textContent = "Reverted to deployment default.";
+        providerFeedback.classList.add("success");
+      }
+    } catch {
+      providerFeedback.textContent = "Network error. Please try again.";
+      providerFeedback.classList.add("error");
+    } finally {
+      providerSubmit.disabled = false;
+      providerReset.disabled = false;
     }
   });
 

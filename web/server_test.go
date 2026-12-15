@@ -14,6 +14,7 @@ import (
 	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/household"
+	"github.com/griffdawg123/meal-planner/llm"
 	"github.com/griffdawg123/meal-planner/web"
 	_ "modernc.org/sqlite"
 )
@@ -793,5 +794,332 @@ func TestNilHouseholdsServiceFailsCleanly(t *testing.T) {
 	srv.ServeHTTP(addRec, addReq)
 	if addRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("POST /api/members with nil Households status = %d, want %d", addRec.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestProviderEndpointsRequireAuth(t *testing.T) {
+	env := newTestEnv(t, nil)
+	srv := web.NewServer(web.Config{
+		Auth:            env.auth,
+		Households:      env.households,
+		ProviderConfigs: llm.NewProviderConfigs(env.db, nil),
+	})
+
+	for _, tc := range []struct {
+		method string
+		body   string
+	}{
+		{http.MethodGet, ""},
+		{http.MethodPut, `{"provider":"openai","model":"gpt-4o-mini","api_key_ref":"env:OPENAI_API_KEY"}`},
+		{http.MethodDelete, ""},
+	} {
+		req := httptest.NewRequest(tc.method, "/api/provider", strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s /api/provider unauthenticated status = %d, want %d", tc.method, rec.Code, http.StatusUnauthorized)
+		}
+	}
+}
+
+func TestNilProviderConfigsReturns503(t *testing.T) {
+	env := newTestEnv(t, nil)
+	_, _ = env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	cookie := env.signIn(t, "alice@example.com")
+
+	srv := web.NewServer(web.Config{
+		Auth: env.auth,
+	})
+
+	for _, tc := range []struct {
+		method string
+		body   string
+	}{
+		{http.MethodGet, ""},
+		{http.MethodPut, `{"provider":"openai","model":"gpt-4o-mini","api_key_ref":"env:OPENAI_API_KEY"}`},
+		{http.MethodDelete, ""},
+	} {
+		req := httptest.NewRequest(tc.method, "/api/provider", strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s /api/provider with nil ProviderConfigs status = %d, want %d", tc.method, rec.Code, http.StatusServiceUnavailable)
+		}
+	}
+}
+
+func TestProviderEndpointsLifecycleAndSecurity(t *testing.T) {
+	env := newTestEnv(t, nil)
+	_, _ = env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	_, _ = env.createLinkedMember(t, "House B", "Bob", "bob@example.com")
+	aliceCookie := env.signIn(t, "alice@example.com")
+	bobCookie := env.signIn(t, "bob@example.com")
+
+	type providerPayload struct {
+		Configured bool   `json:"configured"`
+		Source     string `json:"source"`
+		Provider   string `json:"provider"`
+		BaseURL    string `json:"base_url"`
+		Model      string `json:"model"`
+		APIKeyRef  string `json:"api_key_ref"`
+		Presets    []struct {
+			Name    string `json:"name"`
+			Label   string `json:"label"`
+			BaseURL string `json:"base_url"`
+		} `json:"presets"`
+	}
+
+	// 1. Unconfigured (source: "none").
+	srvNoDefault := web.NewServer(web.Config{
+		Auth:            env.auth,
+		Households:      env.households,
+		ProviderConfigs: llm.NewProviderConfigs(env.db, nil),
+	})
+	getReq := httptest.NewRequest(http.MethodGet, "/api/provider", nil)
+	getReq.AddCookie(aliceCookie)
+	getRec := httptest.NewRecorder()
+	srvNoDefault.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/provider (none) status = %d, want %d", getRec.Code, http.StatusOK)
+	}
+	var got providerPayload
+	if err := json.NewDecoder(getRec.Body).Decode(&got); err != nil {
+		t.Fatalf("decode none payload: %v", err)
+	}
+	if got.Configured || got.Source != "none" || got.APIKeyRef != "" {
+		t.Fatalf("none payload = %+v, want configured=false source=none", got)
+	}
+	if len(got.Presets) != 4 {
+		t.Fatalf("presets count = %d, want 4", len(got.Presets))
+	}
+
+	// 2. Deployment default (source: "deployment", api_key_ref omitted).
+	deployment := llm.ProviderConfig{
+		Provider: "openai",
+		BaseURL:  "https://api.openai.com/v1",
+		Model:    "gpt-4o-mini",
+		APIKey:   "env:SECRET_OPERATOR_KEY",
+	}
+	srv := web.NewServer(web.Config{
+		Auth:            env.auth,
+		Households:      env.households,
+		ProviderConfigs: llm.NewProviderConfigs(env.db, &deployment),
+	})
+
+	getDepReq := httptest.NewRequest(http.MethodGet, "/api/provider", nil)
+	getDepReq.AddCookie(aliceCookie)
+	getDepRec := httptest.NewRecorder()
+	srv.ServeHTTP(getDepRec, getDepReq)
+	if getDepRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/provider (deployment) status = %d, want %d", getDepRec.Code, http.StatusOK)
+	}
+	if strings.Contains(getDepRec.Body.String(), "SECRET_OPERATOR_KEY") || strings.Contains(getDepRec.Body.String(), "api_key_ref") {
+		t.Fatalf("deployment response leaked api_key_ref: %s", getDepRec.Body.String())
+	}
+	got = providerPayload{}
+	if err := json.NewDecoder(getDepRec.Body).Decode(&got); err != nil {
+		t.Fatalf("decode deployment payload: %v", err)
+	}
+	if !got.Configured || got.Source != "deployment" || got.Provider != "openai" || got.Model != "gpt-4o-mini" {
+		t.Fatalf("deployment payload = %+v", got)
+	}
+
+	// 3. PUT presets (openai, openrouter, anthropic) with blank base_url auto-fill, plus custom.
+	for _, tc := range []struct {
+		name        string
+		body        string
+		wantProv    string
+		wantBaseURL string
+		wantModel   string
+		wantKeyRef  string
+	}{
+		{
+			name:        "openai preset auto-fills base_url",
+			body:        `{"provider":"openai","model":"gpt-4o","api_key_ref":"env:HOUSE_OPENAI_KEY"}`,
+			wantProv:    "openai",
+			wantBaseURL: "https://api.openai.com/v1",
+			wantModel:   "gpt-4o",
+			wantKeyRef:  "env:HOUSE_OPENAI_KEY",
+		},
+		{
+			name:        "openrouter preset auto-fills base_url",
+			body:        `{"provider":"openrouter","model":"openai/gpt-4o-mini","api_key_ref":"env:HOUSE_OR_KEY"}`,
+			wantProv:    "openrouter",
+			wantBaseURL: "https://openrouter.ai/api/v1",
+			wantModel:   "openai/gpt-4o-mini",
+			wantKeyRef:  "env:HOUSE_OR_KEY",
+		},
+		{
+			name:        "anthropic preset auto-fills base_url",
+			body:        `{"provider":"anthropic","model":"claude-sonnet-4-20250514","api_key_ref":"file:/run/secrets/anthropic"}`,
+			wantProv:    "anthropic",
+			wantBaseURL: "https://api.anthropic.com/v1",
+			wantModel:   "claude-sonnet-4-20250514",
+			wantKeyRef:  "file:/run/secrets/anthropic",
+		},
+		{
+			name:        "custom provider with explicit base_url",
+			body:        `{"provider":"custom","base_url":"http://localhost:11434/v1","model":"llama3.2","api_key_ref":"env:LOCAL_LLM_KEY"}`,
+			wantProv:    "custom",
+			wantBaseURL: "http://localhost:11434/v1",
+			wantModel:   "llama3.2",
+			wantKeyRef:  "env:LOCAL_LLM_KEY",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			putReq := httptest.NewRequest(http.MethodPut, "/api/provider", strings.NewReader(tc.body))
+			putReq.Header.Set("Content-Type", "application/json")
+			putReq.AddCookie(aliceCookie)
+			putRec := httptest.NewRecorder()
+			srv.ServeHTTP(putRec, putReq)
+			if putRec.Code != http.StatusOK {
+				t.Fatalf("PUT /api/provider status = %d, want %d; body = %s", putRec.Code, http.StatusOK, putRec.Body.String())
+			}
+			var resp providerPayload
+			if err := json.NewDecoder(putRec.Body).Decode(&resp); err != nil {
+				t.Fatalf("decode PUT payload: %v", err)
+			}
+			if !resp.Configured || resp.Source != "household" || resp.Provider != tc.wantProv || resp.BaseURL != tc.wantBaseURL || resp.Model != tc.wantModel || resp.APIKeyRef != tc.wantKeyRef {
+				t.Fatalf("PUT response = %+v, want provider=%q base_url=%q model=%q api_key_ref=%q", resp, tc.wantProv, tc.wantBaseURL, tc.wantModel, tc.wantKeyRef)
+			}
+		})
+	}
+
+	// 4. Cross-household isolation: Bob still sees deployment default, not Alice's household config.
+	bobReq := httptest.NewRequest(http.MethodGet, "/api/provider", nil)
+	bobReq.AddCookie(bobCookie)
+	bobRec := httptest.NewRecorder()
+	srv.ServeHTTP(bobRec, bobReq)
+	if bobRec.Code != http.StatusOK {
+		t.Fatalf("Bob GET /api/provider status = %d, want %d", bobRec.Code, http.StatusOK)
+	}
+	got = providerPayload{}
+	if err := json.NewDecoder(bobRec.Body).Decode(&got); err != nil {
+		t.Fatalf("decode Bob payload: %v", err)
+	}
+	if got.Source != "deployment" || got.Model != "gpt-4o-mini" {
+		t.Fatalf("Bob saw unexpected provider config: %+v", got)
+	}
+
+	// 5. Invalid PUT inputs return 400 and never echo raw keys or URL credentials.
+	for _, tc := range []struct {
+		name      string
+		body      string
+		forbidStr string
+	}{
+		{
+			name:      "raw API key rejected without echoing",
+			body:      `{"provider":"openai","model":"gpt-4o-mini","api_key_ref":"sk-secret-12345"}`,
+			forbidStr: "sk-secret-12345",
+		},
+		{
+			name:      "relative file path rejected without echoing",
+			body:      `{"provider":"openai","model":"gpt-4o-mini","api_key_ref":"file:relative/secret.txt"}`,
+			forbidStr: "relative/secret.txt",
+		},
+		{
+			name:      "URL credentials rejected without echoing",
+			body:      `{"provider":"custom","base_url":"https://user:supersecret@example.com/v1","model":"gpt-4o-mini","api_key_ref":"env:OPENAI_API_KEY"}`,
+			forbidStr: "supersecret",
+		},
+		{
+			name:      "URL query rejected",
+			body:      `{"provider":"custom","base_url":"https://example.com/v1?api_key=leakme","model":"gpt-4o-mini","api_key_ref":"env:OPENAI_API_KEY"}`,
+			forbidStr: "leakme",
+		},
+		{
+			name: "blank model rejected",
+			body: `{"provider":"openai","model":"   ","api_key_ref":"env:OPENAI_API_KEY"}`,
+		},
+		{
+			name: "custom without base_url rejected",
+			body: `{"provider":"custom","model":"llama3.2","api_key_ref":"env:LOCAL_LLM_KEY"}`,
+		},
+		{
+			name: "malformed JSON rejected",
+			body: `{"provider":"openai"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/provider", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(aliceCookie)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("PUT /api/provider status = %d, want %d; body = %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+			}
+			if tc.forbidStr != "" && strings.Contains(rec.Body.String(), tc.forbidStr) {
+				t.Fatalf("400 response leaked sensitive input %q: %s", tc.forbidStr, rec.Body.String())
+			}
+		})
+	}
+
+	// 6. DELETE /api/provider reverts Alice to deployment default.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/provider", nil)
+	delReq.AddCookie(aliceCookie)
+	delRec := httptest.NewRecorder()
+	srv.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/provider status = %d, want %d", delRec.Code, http.StatusOK)
+	}
+	if strings.Contains(delRec.Body.String(), "SECRET_OPERATOR_KEY") {
+		t.Fatalf("DELETE fallback response leaked deployment api_key_ref: %s", delRec.Body.String())
+	}
+	got = providerPayload{}
+	if err := json.NewDecoder(delRec.Body).Decode(&got); err != nil {
+		t.Fatalf("decode DELETE payload: %v", err)
+	}
+	if !got.Configured || got.Source != "deployment" {
+		t.Fatalf("DELETE fallback payload = %+v, want configured=true source=deployment", got)
+	}
+
+	// 7. DELETE /api/provider without deployment default falls back to none.
+	delNoneReq := httptest.NewRequest(http.MethodDelete, "/api/provider", nil)
+	delNoneReq.AddCookie(aliceCookie)
+	delNoneRec := httptest.NewRecorder()
+	srvNoDefault.ServeHTTP(delNoneRec, delNoneReq)
+	if delNoneRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/provider (no default) status = %d, want %d", delNoneRec.Code, http.StatusOK)
+	}
+	got = providerPayload{}
+	if err := json.NewDecoder(delNoneRec.Body).Decode(&got); err != nil {
+		t.Fatalf("decode DELETE none payload: %v", err)
+	}
+	if got.Configured || got.Source != "none" {
+		t.Fatalf("DELETE none payload = %+v, want configured=false source=none", got)
+	}
+}
+
+func TestIndexIncludesProviderPanel(t *testing.T) {
+	env := newTestEnv(t, nil)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	env.server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`id="provider-btn"`,
+		`id="provider-panel"`,
+		`id="provider-form"`,
+		`id="provider-select"`,
+		`id="provider-base-url"`,
+		`id="provider-model"`,
+		`id="provider-api-key-ref"`,
+		`id="provider-reset"`,
+		`id="provider-feedback"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / HTML missing %s", want)
+		}
 	}
 }

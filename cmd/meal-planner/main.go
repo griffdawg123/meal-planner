@@ -19,6 +19,7 @@ import (
 	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/household"
+	"github.com/griffdawg123/meal-planner/llm"
 	"github.com/griffdawg123/meal-planner/recipe"
 	"github.com/griffdawg123/meal-planner/telegram"
 	"github.com/griffdawg123/meal-planner/web"
@@ -63,7 +64,10 @@ func main() {
 	errCh := make(chan error, 2)
 
 	if *webAddr != "" {
-		webServer := newWebServer(database)
+		webServer, err := newWebServer(database)
+		if err != nil {
+			log.Fatalf("initialize web server: %v", err)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -92,10 +96,18 @@ func main() {
 	}
 }
 
-func newWebServer(database *sql.DB) *web.Server {
+func newWebServer(database *sql.DB) (*web.Server, error) {
+	var deployment *llm.ProviderConfig
+	if cfg, err := llm.ProviderConfigFromEnv(); err == nil {
+		deployment = &cfg
+	} else if !errors.Is(err, llm.ErrProviderNotConfigured) {
+		return nil, fmt.Errorf("load model provider config: %w", err)
+	}
+
 	authentication := auth.NewService(database)
 	households := household.NewService(database)
 	recipes := recipe.NewService(database)
+	providerConfigs := llm.NewProviderConfigs(database, deployment)
 	events := &household.DraftPlanEvents{}
 	planner := household.NewPlanner(households, events)
 
@@ -103,6 +115,7 @@ func newWebServer(database *sql.DB) *web.Server {
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
+		ProviderConfigs: providerConfigs,
 		MagicLinkSender: web.LoggingMagicLinkSender,
 		Responder:       responder,
 	})
@@ -110,7 +123,7 @@ func newWebServer(database *sql.DB) *web.Server {
 		server.PostAssistantMessage(event.HouseholdID, web.FormatDraftPlan(event.Dinners))
 		return nil
 	})
-	return server
+	return server, nil
 }
 
 func runWebServer(ctx context.Context, addr string, handler http.Handler) error {
