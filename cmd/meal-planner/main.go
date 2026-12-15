@@ -64,7 +64,11 @@ func main() {
 	errCh := make(chan error, 2)
 
 	if *webAddr != "" {
-		webServer, err := newWebServer(database)
+		magicLinkSender, err := loadMagicLinkSender()
+		if err != nil {
+			log.Fatalf("load smtp config: %v", err)
+		}
+		webServer, err := newWebServer(database, magicLinkSender)
 		if err != nil {
 			log.Fatalf("initialize web server: %v", err)
 		}
@@ -96,7 +100,24 @@ func main() {
 	}
 }
 
-func newWebServer(database *sql.DB) (*web.Server, error) {
+func loadMagicLinkSender() (web.MagicLinkSender, error) {
+	cfg, err := web.SMTPConfigFromEnv()
+	if errors.Is(err, web.ErrSMTPNotConfigured) {
+		log.Printf("smtp not configured; magic-link sign-in URLs will be logged to stderr")
+		return web.LoggingMagicLinkSender, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sender, err := web.NewSMTPMagicLinkSender(cfg)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("smtp magic-link delivery enabled: host=%s port=%d tls=%s from=%s", cfg.Host, cfg.Port, cfg.TLSMode, cfg.From)
+	return sender, nil
+}
+
+func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.Server, error) {
 	var deployment *llm.ProviderConfig
 	cfg, err := llm.ProviderConfigFromEnv()
 	if errors.Is(err, llm.ErrProviderNotConfigured) {
@@ -119,7 +140,7 @@ func newWebServer(database *sql.DB) (*web.Server, error) {
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
-		MagicLinkSender: web.LoggingMagicLinkSender,
+		MagicLinkSender: magicLinkSender,
 		Responder:       responder,
 	})
 	events.Subscribe(func(_ context.Context, event household.DraftPlanCreated) error {

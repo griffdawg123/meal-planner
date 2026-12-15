@@ -8,6 +8,7 @@ import (
 
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/llm"
+	"github.com/griffdawg123/meal-planner/web"
 	_ "modernc.org/sqlite"
 )
 
@@ -32,7 +33,7 @@ func TestNewWebServerProviderConfig(t *testing.T) {
 		t.Setenv(llm.ProviderAPIKeyEnv, "")
 		t.Setenv(llm.ProviderAPIKeyFileEnv, "")
 
-		srv, err := newWebServer(openTestDB(t))
+		srv, err := newWebServer(openTestDB(t), web.LoggingMagicLinkSender)
 		if err != nil {
 			t.Fatalf("newWebServer returned error when unconfigured: %v", err)
 		}
@@ -47,7 +48,7 @@ func TestNewWebServerProviderConfig(t *testing.T) {
 		t.Setenv(llm.ProviderAPIKeyEnv, "")
 		t.Setenv(llm.ProviderAPIKeyFileEnv, "")
 
-		_, err := newWebServer(openTestDB(t))
+		_, err := newWebServer(openTestDB(t), web.LoggingMagicLinkSender)
 		if !errors.Is(err, llm.ErrInvalidProviderConfig) {
 			t.Fatalf("newWebServer error = %v, want wrapping ErrInvalidProviderConfig", err)
 		}
@@ -59,7 +60,7 @@ func TestNewWebServerProviderConfig(t *testing.T) {
 		t.Setenv(llm.ProviderAPIKeyEnv, "test-key")
 		t.Setenv(llm.ProviderAPIKeyFileEnv, "")
 
-		srv, err := newWebServer(openTestDB(t))
+		srv, err := newWebServer(openTestDB(t), web.LoggingMagicLinkSender)
 		if err != nil {
 			t.Fatalf("newWebServer returned error with valid config: %v", err)
 		}
