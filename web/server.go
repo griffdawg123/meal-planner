@@ -39,6 +39,13 @@ func (f MagicLinkSenderFunc) SendMagicLink(ctx context.Context, email, verifyURL
 	return f(ctx, email, verifyURL)
 }
 
+// LoggingMagicLinkSender logs magic-link sign-in URLs for local and self-hosted UAT when no
+// external mailer is configured.
+var LoggingMagicLinkSender MagicLinkSender = MagicLinkSenderFunc(func(_ context.Context, email, verifyURL string) error {
+	log.Printf("web: magic link for %s: %s", email, verifyURL)
+	return nil
+})
+
 // ChatResponder produces an assistant reply for an authenticated chat message.
 type ChatResponder interface {
 	Respond(ctx context.Context, principal auth.Principal, message string) (string, error)
@@ -115,6 +122,21 @@ func NewServer(cfg Config) *Server {
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
+}
+
+// PostAssistantMessage appends an assistant message to householdID's web chat thread, such as a
+// newly generated weekly draft plan.
+func (s *Server) PostAssistantMessage(householdID, content string) {
+	msg := Message{
+		ID:          uuid.NewString(),
+		HouseholdID: householdID,
+		Role:        "assistant",
+		Content:     content,
+		CreatedAt:   time.Now().UTC(),
+	}
+	s.mu.Lock()
+	s.messages[householdID] = append(s.messages[householdID], msg)
+	s.mu.Unlock()
 }
 
 func (s *Server) routes() {

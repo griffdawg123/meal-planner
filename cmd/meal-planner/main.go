@@ -7,43 +7,140 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
+	"github.com/griffdawg123/meal-planner/household"
+	"github.com/griffdawg123/meal-planner/recipe"
 	"github.com/griffdawg123/meal-planner/telegram"
+	"github.com/griffdawg123/meal-planner/web"
 	_ "modernc.org/sqlite"
 )
 
 // pollTimeout is how long each Telegram long poll waits for an update.
 const pollTimeout = 50 * time.Second
 
+const webShutdownTimeout = 5 * time.Second
+
 func main() {
 	databasePath := flag.String("db", "meal-planner.db", "path to the SQLite database file")
+	webAddr := flag.String("web-addr", "", "optional address to serve the web chat UI (e.g. :8080; disabled when empty)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := initializeDatabase(ctx, *databasePath); err != nil {
+	database, err := openDatabase(ctx, *databasePath)
+	if err != nil {
 		log.Fatalf("initialize database: %v", err)
 	}
+	defer database.Close()
 	log.Printf("database ready: %s", *databasePath)
 
-	token, err := telegram.BotTokenFromEnv()
-	if errors.Is(err, telegram.ErrBotTokenMissing) {
-		log.Printf("telegram bot not started: %v", err)
-		return
+	token, tokenErr := telegram.BotTokenFromEnv()
+	if tokenErr != nil && !errors.Is(tokenErr, telegram.ErrBotTokenMissing) {
+		log.Fatalf("load telegram bot token: %v", tokenErr)
 	}
+	if errors.Is(tokenErr, telegram.ErrBotTokenMissing) {
+		log.Printf("telegram bot not started: %v", tokenErr)
+		if *webAddr == "" {
+			return
+		}
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	if *webAddr != "" {
+		webServer := newWebServer(database)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := runWebServer(runCtx, *webAddr, webServer); err != nil && !errors.Is(err, context.Canceled) {
+				errCh <- fmt.Errorf("run web server: %w", err)
+				cancel()
+			}
+		}()
+	}
+
+	if tokenErr == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := runBot(runCtx, token); err != nil && !errors.Is(err, context.Canceled) {
+				errCh <- fmt.Errorf("run telegram bot: %w", err)
+				cancel()
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		log.Fatalf("%v", err)
+	}
+}
+
+func newWebServer(database *sql.DB) *web.Server {
+	authentication := auth.NewService(database)
+	households := household.NewService(database)
+	recipes := recipe.NewService(database)
+	events := &household.DraftPlanEvents{}
+	planner := household.NewPlanner(households, events)
+
+	responder := web.NewHouseholdResponder(households, planner, recipes)
+	server := web.NewServer(web.Config{
+		Auth:            authentication,
+		MagicLinkSender: web.LoggingMagicLinkSender,
+		Responder:       responder,
+	})
+	events.Subscribe(func(_ context.Context, event household.DraftPlanCreated) error {
+		server.PostAssistantMessage(event.HouseholdID, web.FormatDraftPlan(event.Dinners))
+		return nil
+	})
+	return server
+}
+
+func runWebServer(ctx context.Context, addr string, handler http.Handler) error {
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("load telegram bot token: %v", err)
+		return err
 	}
-	if err := runBot(ctx, token); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatalf("run telegram bot: %v", err)
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Printf("web chat UI listening on http://%s", ln.Addr().String())
+
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+		close(serveErr)
+	}()
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), webShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return err
+		}
+		return <-serveErr
 	}
 }
 
@@ -71,10 +168,10 @@ func runBot(ctx context.Context, token string) error {
 	return poller.Run(ctx)
 }
 
-func initializeDatabase(ctx context.Context, databasePath string) error {
+func openDatabase(ctx context.Context, databasePath string) (*sql.DB, error) {
 	absolutePath, err := filepath.Abs(databasePath)
 	if err != nil {
-		return fmt.Errorf("resolve database path: %w", err)
+		return nil, fmt.Errorf("resolve database path: %w", err)
 	}
 
 	dsn := (&url.URL{
@@ -84,13 +181,13 @@ func initializeDatabase(ctx context.Context, databasePath string) error {
 	}).String()
 	database, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		return nil, fmt.Errorf("open database: %w", err)
 	}
-	defer database.Close()
 
 	if err := mealdb.ApplySchema(ctx, database); err != nil {
-		return fmt.Errorf("apply schema: %w", err)
+		_ = database.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 
-	return nil
+	return database, nil
 }

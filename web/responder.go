@@ -1,0 +1,497 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/griffdawg123/meal-planner/auth"
+	"github.com/griffdawg123/meal-planner/household"
+	"github.com/griffdawg123/meal-planner/recipe"
+	"github.com/griffdawg123/meal-planner/shoppinglist"
+)
+
+var datePattern = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}\b`)
+
+// HouseholdResponder connects web chat messages to real household, planning, recipe, and
+// shopping-list operations, scoped to the authenticated principal's household.
+type HouseholdResponder struct {
+	households *household.Service
+	planner    *household.Planner
+	recipes    *recipe.Service
+
+	mu    sync.RWMutex
+	lists map[string]*shoppinglist.List
+}
+
+// NewHouseholdResponder returns a ChatResponder backed by households, planner, and recipes.
+func NewHouseholdResponder(households *household.Service, planner *household.Planner, recipes *recipe.Service) *HouseholdResponder {
+	return &HouseholdResponder{
+		households: households,
+		planner:    planner,
+		recipes:    recipes,
+		lists:      make(map[string]*shoppinglist.List),
+	}
+}
+
+// Respond parses message and executes the corresponding household action for principal.
+func (r *HouseholdResponder) Respond(ctx context.Context, principal auth.Principal, message string) (string, error) {
+	trimmed := strings.TrimSpace(message)
+	lower := strings.ToLower(trimmed)
+
+	switch {
+	case lower == "help" || lower == "?":
+		return helpText(), nil
+
+	case isViewPlanCommand(lower):
+		return r.handleViewPlan(ctx, principal)
+
+	case isConfirmPlanCommand(lower):
+		return r.handleConfirmPlan(ctx, principal)
+
+	case isAwayCommand(lower):
+		return r.handleAwayNights(ctx, principal, trimmed)
+
+	case isReplaceDinnerCommand(lower):
+		return r.handleReplaceDinner(ctx, principal, trimmed)
+
+	case isListRecipesCommand(lower):
+		return r.handleListRecipes(ctx, principal)
+
+	case isViewRecipeCommand(lower):
+		return r.handleViewRecipe(ctx, principal, trimmed)
+
+	case isViewShoppingListCommand(lower):
+		return r.handleViewShoppingList(principal), nil
+
+	case isCheckOffItemCommand(lower):
+		return r.handleCheckOffItem(principal, trimmed), nil
+
+	case isAddShoppingItemCommand(lower):
+		return r.handleAddShoppingItem(principal, trimmed), nil
+
+	default:
+		return "I didn't understand that request. " + helpText(), nil
+	}
+}
+
+func helpText() string {
+	return "You can try:\n" +
+		"- plan (view current draft plan)\n" +
+		"- away YYYY-MM-DD (mark away nights)\n" +
+		"- replace YYYY-MM-DD with <Meal Title> (replace a dinner)\n" +
+		"- confirm plan (confirm the current draft)\n" +
+		"- recipes / recipe <name> (list or view stored recipes)\n" +
+		"- shopping list / add <item> / check <item> (manage shopping list)"
+}
+
+func (r *HouseholdResponder) handleViewPlan(ctx context.Context, principal auth.Principal) (string, error) {
+	dinners, err := r.households.DraftDinners(ctx, principal.HouseholdID)
+	if err != nil {
+		return formatHouseholdError(err), nil
+	}
+	if len(dinners) == 0 {
+		return "There is no draft plan yet for your household.", nil
+	}
+	return FormatDraftPlan(dinners), nil
+}
+
+// FormatDraftPlan renders a household's draft dinners as a readable chat message.
+func FormatDraftPlan(dinners []household.DraftDinner) string {
+	var b strings.Builder
+	b.WriteString("Current draft plan:")
+	for _, d := range dinners {
+		b.WriteString("\n- ")
+		b.WriteString(d.Night)
+		b.WriteString(": ")
+		b.WriteString(d.Title)
+		if desc := strings.TrimSpace(d.Description); desc != "" {
+			b.WriteString(" — ")
+			b.WriteString(desc)
+		}
+	}
+	return b.String()
+}
+
+func (r *HouseholdResponder) handleAwayNights(ctx context.Context, principal auth.Principal, message string) (string, error) {
+	nights := datePattern.FindAllString(message, -1)
+	if len(nights) == 0 {
+		return "Please include at least one date in YYYY-MM-DD format, for example: away 2026-04-20", nil
+	}
+	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
+	}
+	if err := r.households.RecordAwayNights(ctx, principal.HouseholdID, principal.MemberID, nights...); err != nil {
+		return formatHouseholdError(err), nil
+	}
+	return fmt.Sprintf("Got it, I've marked you away on %s.", strings.Join(nights, ", ")), nil
+}
+
+func (r *HouseholdResponder) handleReplaceDinner(ctx context.Context, principal auth.Principal, message string) (string, error) {
+	night := datePattern.FindString(message)
+	if night == "" {
+		return "Please specify the night and replacement meal, for example: replace 2026-04-20 with Veggie Tacos", nil
+	}
+
+	idx := strings.Index(message, night)
+	rest := strings.TrimSpace(message[idx+len(night):])
+	lowerRest := strings.ToLower(rest)
+	for _, sep := range []string{"with ", "to ", ": "} {
+		if strings.HasPrefix(lowerRest, sep) {
+			rest = strings.TrimSpace(rest[len(sep):])
+			break
+		}
+	}
+	if rest == "" {
+		return "Please specify the replacement meal, for example: replace " + night + " with Veggie Tacos", nil
+	}
+
+	meal := r.resolveMeal(ctx, principal.HouseholdID, rest)
+	if err := r.planner.ReviseDinner(ctx, principal.HouseholdID, night, meal); err != nil {
+		return formatHouseholdError(err), nil
+	}
+	return fmt.Sprintf("Updated %s to %s.", night, meal.Title), nil
+}
+
+func (r *HouseholdResponder) resolveMeal(ctx context.Context, householdID, spec string) household.Meal {
+	title := spec
+	var conflicts []string
+
+	// Support optional inline conflict tags: "Peanut Noodles (peanuts, dairy)"
+	if open := strings.LastIndex(title, "("); open > 0 && strings.HasSuffix(title, ")") {
+		raw := strings.TrimSpace(title[open+1 : len(title)-1])
+		raw = strings.TrimPrefix(strings.ToLower(raw), "conflicts:")
+		for _, t := range strings.Split(raw, ",") {
+			if cleaned := strings.TrimSpace(t); cleaned != "" {
+				conflicts = append(conflicts, cleaned)
+			}
+		}
+		title = strings.TrimSpace(title[:open])
+	}
+
+	// If a stored recipe in this household matches the title, use its description and preference tags.
+	if r.recipes != nil {
+		if stored, err := r.recipes.List(ctx, householdID); err == nil {
+			for _, rec := range stored {
+				if strings.EqualFold(strings.TrimSpace(rec.Title), title) {
+					mergedConflicts := append([]string(nil), rec.Conflicts...)
+					mergedConflicts = append(mergedConflicts, conflicts...)
+					return household.Meal{
+						Title:       rec.Title,
+						Description: rec.Description,
+						Satisfies:   append([]string(nil), rec.Satisfies...),
+						Conflicts:   mergedConflicts,
+					}
+				}
+			}
+		}
+	}
+
+	return household.Meal{
+		Title:     title,
+		Conflicts: conflicts,
+	}
+}
+
+func (r *HouseholdResponder) handleConfirmPlan(ctx context.Context, principal auth.Principal) (string, error) {
+	if err := r.planner.ConfirmPlan(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
+	}
+	return "Thanks, the plan is confirmed. I'll let everyone know when the recipes and shopping list are ready.", nil
+}
+
+func (r *HouseholdResponder) handleListRecipes(ctx context.Context, principal auth.Principal) (string, error) {
+	if r.recipes == nil {
+		return "Recipe storage is not configured.", nil
+	}
+	stored, err := r.recipes.List(ctx, principal.HouseholdID)
+	if err != nil {
+		return formatHouseholdError(err), nil
+	}
+	if len(stored) == 0 {
+		return "Your household recipe book is empty.", nil
+	}
+	var b strings.Builder
+	b.WriteString("Stored recipes:")
+	for _, rec := range stored {
+		b.WriteString("\n- ")
+		b.WriteString(rec.Title)
+		if desc := strings.TrimSpace(rec.Description); desc != "" {
+			b.WriteString(" — ")
+			b.WriteString(desc)
+		}
+	}
+	return b.String(), nil
+}
+
+func (r *HouseholdResponder) handleViewRecipe(ctx context.Context, principal auth.Principal, message string) (string, error) {
+	if r.recipes == nil {
+		return "Recipe storage is not configured.", nil
+	}
+	query := stripCommandPrefix(message, []string{"view recipe ", "show recipe ", "recipe "})
+	if query == "" {
+		return "Please name the recipe you want to view, for example: recipe Roast Chicken", nil
+	}
+
+	stored, err := r.recipes.List(ctx, principal.HouseholdID)
+	if err != nil {
+		return formatHouseholdError(err), nil
+	}
+
+	var matched *recipe.Recipe
+	for i := range stored {
+		if strings.EqualFold(stored[i].ID, query) || strings.EqualFold(strings.TrimSpace(stored[i].Title), query) {
+			matched = &stored[i]
+			break
+		}
+	}
+	if matched == nil {
+		return fmt.Sprintf("I couldn't find a recipe named %q in your household recipe book.", query), nil
+	}
+
+	var b strings.Builder
+	b.WriteString(matched.Title)
+	if desc := strings.TrimSpace(matched.Description); desc != "" {
+		b.WriteString("\n")
+		b.WriteString(desc)
+	}
+	b.WriteString(fmt.Sprintf("\nServings: %d", matched.Portions))
+	if len(matched.Ingredients) > 0 {
+		b.WriteString("\nIngredients:")
+		for _, ing := range matched.Ingredients {
+			b.WriteString("\n- ")
+			b.WriteString(formatQuantity(ing.Quantity))
+			if u := strings.TrimSpace(ing.Unit); u != "" {
+				b.WriteString(" ")
+				b.WriteString(u)
+			}
+			b.WriteString(" ")
+			b.WriteString(ing.Name)
+		}
+	}
+	if len(matched.Instructions) > 0 {
+		b.WriteString("\nInstructions:")
+		for i, step := range matched.Instructions {
+			b.WriteString(fmt.Sprintf("\n%d. %s", i+1, step))
+		}
+	}
+	return b.String(), nil
+}
+
+func (r *HouseholdResponder) handleViewShoppingList(principal auth.Principal) string {
+	r.mu.RLock()
+	list := r.lists[principal.HouseholdID]
+	var items []shoppinglist.Item
+	if list != nil {
+		items = append(items, list.Items...)
+	}
+	r.mu.RUnlock()
+
+	if len(items) == 0 {
+		return "Your shopping list is empty."
+	}
+
+	var b strings.Builder
+	b.WriteString("Shopping list:")
+	for _, item := range items {
+		mark := "[ ]"
+		if item.Checked {
+			mark = "[x]"
+		}
+		b.WriteString("\n- ")
+		b.WriteString(mark)
+		b.WriteString(" ")
+		b.WriteString(item.Name)
+		if item.Quantity != 1 || strings.TrimSpace(item.Unit) != "" {
+			b.WriteString(" (")
+			b.WriteString(formatQuantity(item.Quantity))
+			if u := strings.TrimSpace(item.Unit); u != "" {
+				b.WriteString(" ")
+				b.WriteString(u)
+			}
+			b.WriteString(")")
+		}
+	}
+	return b.String()
+}
+
+func (r *HouseholdResponder) handleAddShoppingItem(principal auth.Principal, message string) string {
+	name := stripCommandPrefix(message, []string{
+		"add to shopping list ",
+		"add to list ",
+		"we are out of ",
+		"we're out of ",
+		"out of ",
+		"add ",
+		"buy ",
+		"need ",
+	})
+	if name == "" {
+		return "Please tell me what item to add, for example: add dishwashing liquid"
+	}
+
+	item := shoppinglist.Item{
+		ID:       uuid.NewString(),
+		Name:     name,
+		Quantity: 1,
+		Origin:   shoppinglist.ItemManual,
+	}
+	if err := item.Validate(); err != nil {
+		return "That shopping list item isn't valid, so nothing was added."
+	}
+
+	r.mu.Lock()
+	list := r.lists[principal.HouseholdID]
+	if list == nil {
+		list = &shoppinglist.List{
+			ID:          uuid.NewString(),
+			HouseholdID: principal.HouseholdID,
+			Week:        time.Now().UTC().Format("2006-01-02"),
+			Status:      shoppinglist.ListOpen,
+		}
+		r.lists[principal.HouseholdID] = list
+	}
+	list.Items = append(list.Items, item)
+	r.mu.Unlock()
+
+	return fmt.Sprintf("Added %q to your shopping list.", item.Name)
+}
+
+func (r *HouseholdResponder) handleCheckOffItem(principal auth.Principal, message string) string {
+	name := stripCommandPrefix(message, []string{
+		"check off ",
+		"check ",
+		"bought ",
+		"got ",
+	})
+	if name == "" {
+		return "Please tell me which item to check off, for example: check dishwashing liquid"
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	list := r.lists[principal.HouseholdID]
+	if list == nil {
+		return fmt.Sprintf("I couldn't find %q on your shopping list.", name)
+	}
+	for i := range list.Items {
+		if strings.EqualFold(strings.TrimSpace(list.Items[i].Name), name) {
+			list.Items[i].Checked = true
+			return fmt.Sprintf("Checked off %q on your shopping list.", list.Items[i].Name)
+		}
+	}
+	return fmt.Sprintf("I couldn't find %q on your shopping list.", name)
+}
+
+func isViewPlanCommand(lower string) bool {
+	switch lower {
+	case "plan", "draft", "show plan", "view plan", "current plan", "show draft", "view draft", "menu", "what's for dinner", "whats for dinner":
+		return true
+	}
+	return false
+}
+
+func isConfirmPlanCommand(lower string) bool {
+	switch lower {
+	case "confirm", "confirm plan", "confirm draft", "approve", "approve plan":
+		return true
+	}
+	return false
+}
+
+func isAwayCommand(lower string) bool {
+	return strings.HasPrefix(lower, "away ") ||
+		lower == "away" ||
+		strings.HasPrefix(lower, "mark away") ||
+		strings.HasPrefix(lower, "i'm away") ||
+		strings.HasPrefix(lower, "im away") ||
+		strings.HasPrefix(lower, "not home")
+}
+
+func isReplaceDinnerCommand(lower string) bool {
+	return strings.HasPrefix(lower, "replace ") ||
+		strings.HasPrefix(lower, "swap ") ||
+		strings.HasPrefix(lower, "change ")
+}
+
+func isListRecipesCommand(lower string) bool {
+	switch lower {
+	case "recipes", "list recipes", "show recipes", "recipe book":
+		return true
+	}
+	return false
+}
+
+func isViewRecipeCommand(lower string) bool {
+	return strings.HasPrefix(lower, "recipe ") ||
+		strings.HasPrefix(lower, "view recipe ") ||
+		strings.HasPrefix(lower, "show recipe ")
+}
+
+func isViewShoppingListCommand(lower string) bool {
+	switch lower {
+	case "shopping list", "show shopping list", "view shopping list", "groceries", "list":
+		return true
+	}
+	return false
+}
+
+func isAddShoppingItemCommand(lower string) bool {
+	for _, prefix := range []string{"add ", "buy ", "need ", "we are out of ", "we're out of ", "out of "} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCheckOffItemCommand(lower string) bool {
+	for _, prefix := range []string{"check off ", "check ", "bought ", "got "} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripCommandPrefix(message string, prefixes []string) string {
+	lower := strings.ToLower(message)
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, p) {
+			return strings.TrimSpace(message[len(p):])
+		}
+	}
+	return strings.TrimSpace(message)
+}
+
+func formatQuantity(q float64) string {
+	return strconv.FormatFloat(q, 'f', -1, 64)
+}
+
+func formatHouseholdError(err error) string {
+	switch {
+	case errors.Is(err, household.ErrPermissionDenied):
+		return "Sorry, you don't have permission to do that, so nothing was changed."
+	case errors.Is(err, household.ErrHardConstraint):
+		return "I can't do that because it would break a strict requirement, such as someone's allergy or diet, so nothing was changed."
+	case errors.Is(err, household.ErrNoSuitableMeal):
+		return "I couldn't find a meal that meets everyone's strict requirements."
+	case errors.Is(err, household.ErrNightNotDrafted):
+		return "That night isn't part of your current draft plan, so nothing was changed."
+	case errors.Is(err, household.ErrMemberNotFound):
+		return "I couldn't find that person in your household."
+	case errors.Is(err, household.ErrHouseholdNotFound):
+		return "I couldn't find your household."
+	case errors.Is(err, household.ErrInvalidInput), errors.Is(err, recipe.ErrInvalidInput):
+		return "Some details were missing or not valid, so nothing was changed."
+	default:
+		return "Sorry, something went wrong on my end. Please try again later."
+	}
+}
