@@ -441,3 +441,37 @@ func TestUATTwoPersonSelfServiceOnboarding(t *testing.T) {
 		t.Fatalf("expected 2 household members, got %+v", membersResp.Members)
 	}
 }
+
+func TestUATClearShoppingListFlow(t *testing.T) {
+	env := newUATEnv(t)
+
+	env.createLinkedMember(t, "Clear List Home", "Alice", "alice-clear@example.com")
+	cookie := env.signIn(t, "alice-clear@example.com")
+
+	if reply := env.sendChat(t, cookie, "add eggs"); !strings.Contains(reply, "eggs") {
+		t.Fatalf("add eggs reply = %q", reply)
+	}
+	if reply := env.sendChat(t, cookie, "add milk"); !strings.Contains(reply, "milk") {
+		t.Fatalf("add milk reply = %q", reply)
+	}
+
+	listReply := env.sendChat(t, cookie, "shopping list")
+	if !strings.Contains(listReply, "eggs") || !strings.Contains(listReply, "milk") {
+		t.Fatalf("shopping list reply = %q, want eggs and milk", listReply)
+	}
+
+	clearReply := env.sendChat(t, cookie, "clear shopping list")
+	if clearReply != "Cleared your shopping list." {
+		t.Fatalf("clear shopping list reply = %q, want %q", clearReply, "Cleared your shopping list.")
+	}
+
+	emptyReply := env.sendChat(t, cookie, "shopping list")
+	if emptyReply != "Your shopping list is empty." {
+		t.Fatalf("shopping list after clear = %q, want %q", emptyReply, "Your shopping list is empty.")
+	}
+
+	againReply := env.sendChat(t, cookie, "clear shopping list")
+	if againReply != "Your shopping list is already empty." {
+		t.Fatalf("second clear reply = %q, want %q", againReply, "Your shopping list is already empty.")
+	}
+}

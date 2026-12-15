@@ -204,3 +204,67 @@ func TestExcludeStaplesEmptyStaples(t *testing.T) {
 		t.Fatalf("ExcludeStaples() = %+v, want the item kept when there are no staples", kept)
 	}
 }
+
+func TestListClear(t *testing.T) {
+	orig := List{
+		ID:          "list-1",
+		HouseholdID: "hh-1",
+		Week:        "2026-04-20",
+		Status:      ListOpen,
+		Items: []Item{
+			{ID: "i1", Name: "eggs", Quantity: 1, Origin: ItemManual},
+			{ID: "i2", Name: "milk", Quantity: 2, Unit: "L", Checked: true, Origin: ItemManual},
+		},
+	}
+
+	cleared := orig.Clear()
+
+	if len(cleared.Items) != 0 {
+		t.Fatalf("Clear().Items = %+v, want empty", cleared.Items)
+	}
+	if cleared.ID != orig.ID || cleared.HouseholdID != orig.HouseholdID || cleared.Week != orig.Week || cleared.Status != orig.Status {
+		t.Fatalf("Clear() did not preserve metadata: got %+v, want metadata from %+v", cleared, orig)
+	}
+	if len(orig.Items) != 2 {
+		t.Fatalf("Clear() mutated original list: got %d items, want 2", len(orig.Items))
+	}
+
+	// Idempotent on an already empty list.
+	again := cleared.Clear()
+	if len(again.Items) != 0 || again.ID != orig.ID || again.HouseholdID != orig.HouseholdID || again.Week != orig.Week || again.Status != orig.Status {
+		t.Fatalf("second Clear() = %+v, want equivalent empty list", again)
+	}
+}
+
+func TestListClearChecked(t *testing.T) {
+	orig := List{
+		ID:          "list-2",
+		HouseholdID: "hh-1",
+		Week:        "2026-04-20",
+		Status:      ListOpen,
+		Items: []Item{
+			{ID: "i1", Name: "eggs", Quantity: 1, Checked: false, Origin: ItemManual},
+			{ID: "i2", Name: "milk", Quantity: 1, Checked: true, Origin: ItemManual},
+			{ID: "i3", Name: "bread", Quantity: 1, Checked: false, Origin: ItemManual},
+			{ID: "i4", Name: "butter", Quantity: 1, Checked: true, Origin: ItemManual},
+		},
+	}
+
+	cleared := orig.ClearChecked()
+
+	if len(cleared.Items) != 2 || cleared.Items[0].Name != "eggs" || cleared.Items[1].Name != "bread" {
+		t.Fatalf("ClearChecked().Items = %+v, want [eggs, bread] in order", cleared.Items)
+	}
+	if cleared.ID != orig.ID || cleared.HouseholdID != orig.HouseholdID || cleared.Week != orig.Week || cleared.Status != orig.Status {
+		t.Fatalf("ClearChecked() did not preserve metadata: got %+v", cleared)
+	}
+	if len(orig.Items) != 4 {
+		t.Fatalf("ClearChecked() mutated original list: got %d items, want 4", len(orig.Items))
+	}
+
+	// Idempotent when no items are checked.
+	again := cleared.ClearChecked()
+	if len(again.Items) != 2 || again.Items[0].Name != "eggs" || again.Items[1].Name != "bread" {
+		t.Fatalf("second ClearChecked().Items = %+v, want [eggs, bread]", again.Items)
+	}
+}

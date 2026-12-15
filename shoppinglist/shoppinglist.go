@@ -129,6 +129,28 @@ func (l List) Archive() List {
 	return archived
 }
 
+// Clear returns a copy of l with all items removed, preserving ID, HouseholdID, Week, and Status.
+// l is not modified. Clearing an already empty list returns an equivalent copy.
+func (l List) Clear() List {
+	cleared := l
+	cleared.Items = nil
+	return cleared
+}
+
+// ClearChecked returns a copy of l keeping only unchecked items in their original order,
+// preserving ID, HouseholdID, Week, and Status. l is not modified.
+func (l List) ClearChecked() List {
+	cleared := l
+	var kept []Item
+	for _, item := range l.Items {
+		if !item.Checked {
+			kept = append(kept, item)
+		}
+	}
+	cleared.Items = kept
+	return cleared
+}
+
 // Validate reports whether i is well formed: a non-blank Name, a positive finite Quantity, a
 // recognized Origin, and Sources that are empty for a manual item, non-empty for a generated
 // item, and each individually valid.
