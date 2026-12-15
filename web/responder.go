@@ -226,11 +226,12 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 		if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
 			return formatHouseholdError(err), true
 		}
-		if err := r.households.RecordAwayNights(ctx, principal.HouseholdID, away.MemberID, away.Nights...); err != nil {
-			return formatHouseholdError(err), true
+		newNights, alreadyMarked, errReply := r.applyAwayNights(ctx, principal.HouseholdID, away.MemberID, away.Nights)
+		if errReply != "" {
+			return errReply, true
 		}
 		if away.MemberID == principal.MemberID {
-			return fmt.Sprintf("Got it, I've marked you away on %s.", strings.Join(away.Nights, ", ")), true
+			return formatAwayReply("you", "You're", "you were", newNights, alreadyMarked), true
 		}
 		targetName := away.MemberID
 		for _, m := range members {
@@ -239,7 +240,7 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 				break
 			}
 		}
-		return fmt.Sprintf("Got it, I've marked %s away on %s.", targetName, strings.Join(away.Nights, ", ")), true
+		return formatAwayReply(targetName, targetName+" is", targetName+" was", newNights, alreadyMarked), true
 
 	case llm.IntentReplaceDinner:
 		change, err := llm.ChangeFor(req, intent)
@@ -304,7 +305,17 @@ func (r *HouseholdResponder) handleAwayNights(ctx context.Context, principal aut
 	if len(rawNights) == 0 {
 		return "Please include at least one date in YYYY-MM-DD format, for example: away 2026-04-20", nil
 	}
+	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
+	}
+	newNights, alreadyMarked, errReply := r.applyAwayNights(ctx, principal.HouseholdID, principal.MemberID, rawNights)
+	if errReply != "" {
+		return errReply, nil
+	}
+	return formatAwayReply("you", "You're", "you were", newNights, alreadyMarked), nil
+}
 
+func (r *HouseholdResponder) applyAwayNights(ctx context.Context, householdID, memberID string, rawNights []string) (newNights, alreadyMarked []string, errReply string) {
 	seen := make(map[string]struct{}, len(rawNights))
 	nights := make([]string, 0, len(rawNights))
 	for _, n := range rawNights {
@@ -320,7 +331,7 @@ func (r *HouseholdResponder) handleAwayNights(ctx context.Context, principal aut
 	minNight, maxNight := nights[0], nights[0]
 	for _, n := range nights {
 		if _, err := time.Parse(time.DateOnly, n); err != nil {
-			return fmt.Sprintf("Date %q isn't a valid YYYY-MM-DD date, so nothing was changed.", n), nil
+			return nil, nil, fmt.Sprintf("Date %q isn't a valid YYYY-MM-DD date, so nothing was changed.", n)
 		}
 		if n < today {
 			pastNights = append(pastNights, n)
@@ -333,25 +344,20 @@ func (r *HouseholdResponder) handleAwayNights(ctx context.Context, principal aut
 		}
 	}
 	if len(pastNights) > 0 {
-		return fmt.Sprintf("I can't mark past dates as away (%s). Please use today (%s) or a future date.", strings.Join(pastNights, ", "), today), nil
+		return nil, nil, fmt.Sprintf("I can't mark past dates as away (%s). Please use today (%s) or a future date.", strings.Join(pastNights, ", "), today)
 	}
 
-	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
-		return formatHouseholdError(err), nil
-	}
-
-	existing, err := r.households.ListAwayNights(ctx, principal.HouseholdID, minNight, maxNight)
+	existing, err := r.households.ListAwayNights(ctx, householdID, minNight, maxNight)
 	if err != nil {
-		return formatHouseholdError(err), nil
+		return nil, nil, formatHouseholdError(err)
 	}
 	alreadySet := make(map[string]struct{}, len(existing))
 	for _, a := range existing {
-		if a.MemberID == principal.MemberID {
+		if a.MemberID == memberID {
 			alreadySet[a.Night] = struct{}{}
 		}
 	}
 
-	var newNights, alreadyMarked []string
 	for _, n := range nights {
 		if _, ok := alreadySet[n]; ok {
 			alreadyMarked = append(alreadyMarked, n)
@@ -361,15 +367,22 @@ func (r *HouseholdResponder) handleAwayNights(ctx context.Context, principal aut
 	}
 
 	if len(newNights) == 0 {
-		return fmt.Sprintf("You're already marked away on %s.", strings.Join(alreadyMarked, ", ")), nil
+		return nil, alreadyMarked, ""
 	}
-	if err := r.households.RecordAwayNights(ctx, principal.HouseholdID, principal.MemberID, newNights...); err != nil {
-		return formatHouseholdError(err), nil
+	if err := r.households.RecordAwayNights(ctx, householdID, memberID, newNights...); err != nil {
+		return nil, nil, formatHouseholdError(err)
+	}
+	return newNights, alreadyMarked, ""
+}
+
+func formatAwayReply(object, presentSubject, pastSubject string, newNights, alreadyMarked []string) string {
+	if len(newNights) == 0 {
+		return fmt.Sprintf("%s already marked away on %s.", presentSubject, strings.Join(alreadyMarked, ", "))
 	}
 	if len(alreadyMarked) > 0 {
-		return fmt.Sprintf("Got it, I've marked you away on %s (you were already marked away on %s).", strings.Join(newNights, ", "), strings.Join(alreadyMarked, ", ")), nil
+		return fmt.Sprintf("Got it, I've marked %s away on %s (%s already marked away on %s).", object, strings.Join(newNights, ", "), pastSubject, strings.Join(alreadyMarked, ", "))
 	}
-	return fmt.Sprintf("Got it, I've marked you away on %s.", strings.Join(newNights, ", ")), nil
+	return fmt.Sprintf("Got it, I've marked %s away on %s.", object, strings.Join(newNights, ", "))
 }
 
 func (r *HouseholdResponder) handleReplaceDinner(ctx context.Context, principal auth.Principal, message string) (string, error) {

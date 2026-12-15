@@ -204,6 +204,9 @@ func TestDeterministicShoppingListAndCommandParsing(t *testing.T) {
 func TestLLMFallbackMarkAwayAndPermissions(t *testing.T) {
 	ctx := context.Background()
 	f := newResponderFixture(t)
+	f.responder.WithNow(func() time.Time {
+		return time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+	})
 
 	fake := &fakeLLMProvider{
 		classify: func(_ context.Context, req llm.IntentRequest) (llm.Intent, error) {
@@ -681,6 +684,28 @@ func TestAwayRejectsPastDatesAndHandlesDuplicates(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(reply), "already marked away") {
 		t.Fatalf("duplicate away reply = %q, want already marked away", reply)
+	}
+
+	// Past date via LLM mark_away fallback is also rejected and not persisted.
+	f.responder.WithProvider(&fakeLLMProvider{
+		classify: func(_ context.Context, req llm.IntentRequest) (llm.Intent, error) {
+			return llm.Intent{
+				Kind:     llm.IntentMarkAway,
+				MemberID: req.Sender.ID,
+				Nights:   []string{"2020-01-01"},
+			}, nil
+		},
+	})
+	reply, err = f.responder.Respond(ctx, f.principal, "I was away on New Year's Day 2020")
+	if err != nil {
+		t.Fatalf("llm past away error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "past date") {
+		t.Fatalf("llm past away reply = %q, want past date rejection", reply)
+	}
+	away, err = f.households.ListAwayNights(ctx, f.hh.ID, "2020-01-01", "2020-01-01")
+	if err != nil || len(away) != 0 {
+		t.Fatalf("llm past away persisted = %+v (err=%v), want none", away, err)
 	}
 }
 
