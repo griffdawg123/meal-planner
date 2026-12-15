@@ -1354,3 +1354,80 @@ func TestApplySchemaUpgradesLegacyModelProviderTable(t *testing.T) {
 		t.Fatal("expected CHECK constraint error for invalid provider value")
 	}
 }
+
+func TestApplySchemaUpgradesModelProviderOptionalAPIKeyRef(t *testing.T) {
+	ctx := context.Background()
+	database, err := sql.Open("sqlite", ":memory:?_foreign_keys=on")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	// Create a pre-migration model_provider table that has the provider column
+	// but still requires api_key_ref to match env:* or file:/*.
+	if _, err := database.ExecContext(ctx, `
+		CREATE TABLE household (
+			id TEXT PRIMARY KEY CHECK (id <> ''),
+			name TEXT NOT NULL,
+			timezone TEXT NOT NULL,
+			created_by_member_id TEXT NOT NULL,
+			created_at TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE model_provider (
+			household_id TEXT NOT NULL PRIMARY KEY CHECK (household_id <> ''),
+			provider     TEXT NOT NULL DEFAULT '' CHECK (provider IN ('', 'openai', 'openrouter', 'anthropic', 'custom')),
+			base_url     TEXT NOT NULL CHECK (base_url = trim(base_url) AND base_url <> ''),
+			model        TEXT NOT NULL CHECK (model = trim(model) AND model <> ''),
+			api_key_ref  TEXT NOT NULL CHECK (api_key_ref GLOB 'env:?*' OR api_key_ref GLOB 'file:/?*'),
+			updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+			FOREIGN KEY (household_id) REFERENCES household (id) ON DELETE CASCADE
+		) WITHOUT ROWID;
+		INSERT INTO household (id, name, timezone, created_by_member_id)
+		VALUES ('hh-1', 'Existing', 'UTC', 'm-1'), ('hh-2', 'Local', 'UTC', 'm-2');
+		INSERT INTO model_provider (household_id, provider, base_url, model, api_key_ref)
+		VALUES ('hh-1', 'openai', 'https://api.openai.com/v1', 'gpt-4o-mini', 'env:OPENAI_API_KEY');
+	`); err != nil {
+		t.Fatalf("seed pre-migration tables: %v", err)
+	}
+
+	if err := mealdb.ApplySchema(ctx, database); err != nil {
+		t.Fatalf("ApplySchema on pre-migration db: %v", err)
+	}
+	// Reapplying must be idempotent.
+	if err := mealdb.ApplySchema(ctx, database); err != nil {
+		t.Fatalf("reapply ApplySchema: %v", err)
+	}
+
+	// Existing row is preserved.
+	var provider, baseURL, model, keyRef string
+	if err := database.QueryRowContext(ctx, `
+		SELECT provider, base_url, model, api_key_ref FROM model_provider WHERE household_id = 'hh-1'
+	`).Scan(&provider, &baseURL, &model, &keyRef); err != nil {
+		t.Fatalf("query preserved row: %v", err)
+	}
+	if provider != "openai" || baseURL != "https://api.openai.com/v1" || model != "gpt-4o-mini" || keyRef != "env:OPENAI_API_KEY" {
+		t.Fatalf("preserved row = (%q, %q, %q, %q)", provider, baseURL, model, keyRef)
+	}
+
+	// Custom provider with blank api_key_ref is now allowed.
+	if _, err := database.ExecContext(ctx, `
+		INSERT INTO model_provider (household_id, provider, base_url, model, api_key_ref)
+		VALUES ('hh-2', 'custom', 'http://localhost:8080/v1', 'chat', '')
+	`); err != nil {
+		t.Fatalf("insert custom provider with blank api_key_ref: %v", err)
+	}
+
+	// Non-custom provider with blank api_key_ref is still rejected.
+	if _, err := database.ExecContext(ctx, `
+		UPDATE model_provider SET api_key_ref = '' WHERE household_id = 'hh-1'
+	`); err == nil {
+		t.Fatal("expected CHECK constraint error for openai provider with blank api_key_ref")
+	}
+
+	// Custom provider with raw secret (not env:/file:) is still rejected.
+	if _, err := database.ExecContext(ctx, `
+		UPDATE model_provider SET api_key_ref = 'sk-raw-secret' WHERE household_id = 'hh-2'
+	`); err == nil {
+		t.Fatal("expected CHECK constraint error for custom provider with raw secret")
+	}
+}

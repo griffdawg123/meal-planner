@@ -100,9 +100,13 @@ func (p *OpenAICompatibleProvider) ClassifyIntent(ctx context.Context, request I
 }
 
 func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	apiKey, err := p.config.APIKey.Resolve()
-	if err != nil {
-		return "", fmt.Errorf("resolve API key: %w", err)
+	var apiKey string
+	if p.config.APIKey != "" {
+		var err error
+		apiKey, err = p.config.APIKey.Resolve()
+		if err != nil {
+			return "", fmt.Errorf("resolve API key: %w", err)
+		}
 	}
 
 	body, err := json.Marshal(chatCompletionRequest{
@@ -123,7 +127,9 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -141,10 +147,11 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		detail := formatProviderErrorDetail(raw, apiKey)
-		if detail != "" {
-			return "", fmt.Errorf("model provider returned status %d: %s", resp.StatusCode, detail)
+		return "", &providerStatusError{
+			StatusCode: resp.StatusCode,
+			Detail:     detail,
+			Model:      p.config.Model,
 		}
-		return "", fmt.Errorf("model provider returned status %d", resp.StatusCode)
 	}
 
 	var completion chatCompletionResponse

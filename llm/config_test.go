@@ -52,6 +52,32 @@ func TestProviderConfigValidate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("allows blank API key ref for custom provider", func(t *testing.T) {
+		cfg := llm.ProviderConfig{
+			Provider: "custom",
+			BaseURL:  "http://localhost:8080/v1",
+			Model:    "chat",
+			APIKey:   "",
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("custom provider without API key should be valid: %v", err)
+		}
+	})
+
+	for _, provider := range []string{"", "openai", "openrouter", "anthropic"} {
+		t.Run("rejects blank API key ref for "+provider, func(t *testing.T) {
+			cfg := llm.ProviderConfig{
+				Provider: provider,
+				BaseURL:  "https://api.example.com/v1",
+				Model:    "gpt-4o-mini",
+				APIKey:   "",
+			}
+			if err := cfg.Validate(); !errors.Is(err, llm.ErrInvalidProviderConfig) {
+				t.Fatalf("provider %q with blank APIKey: got %v, want ErrInvalidProviderConfig", provider, err)
+			}
+		})
+	}
 }
 
 func TestSecretRefResolve(t *testing.T) {

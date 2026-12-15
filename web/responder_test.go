@@ -596,6 +596,55 @@ func TestClearShoppingListIsolationAndAuthorization(t *testing.T) {
 	}
 }
 
+func TestLLMFallbackExposesActionableSecretSafeErrors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("household missing env secret includes actionable cause", func(t *testing.T) {
+		f := newResponderFixture(t)
+		configs := llm.NewProviderConfigs(f.db, nil)
+		if err := configs.Save(ctx, f.hh.ID, llm.ProviderConfig{
+			Provider: "custom",
+			BaseURL:  "http://localhost:8080/v1",
+			Model:    "chat",
+			APIKey:   "env:UNSET_HOUSEHOLD_DUMMY_KEY",
+		}); err != nil {
+			t.Fatalf("save provider: %v", err)
+		}
+		f.responder.WithProviderConfigs(configs)
+
+		reply, err := f.responder.Respond(ctx, f.principal, "plan dinners for this week")
+		if err != nil {
+			t.Fatalf("Respond: %v", err)
+		}
+		if !strings.Contains(reply, "API key secret is unavailable") || !strings.Contains(reply, "env:UNSET_HOUSEHOLD_DUMMY_KEY") {
+			t.Fatalf("reply = %q, want actionable missing secret cause", reply)
+		}
+	})
+
+	t.Run("deployment missing secret does not leak operator api_key_ref", func(t *testing.T) {
+		f := newResponderFixture(t)
+		dep := &llm.ProviderConfig{
+			Provider: "openai",
+			BaseURL:  "http://localhost:8080/v1",
+			Model:    "gpt-4o-mini",
+			APIKey:   "env:SECRET_OPERATOR_UNSET_KEY",
+		}
+		configs := llm.NewProviderConfigs(f.db, dep)
+		f.responder.WithProviderConfigs(configs)
+
+		reply, err := f.responder.Respond(ctx, f.principal, "plan dinners for this week")
+		if err != nil {
+			t.Fatalf("Respond: %v", err)
+		}
+		if !strings.Contains(reply, "deployment's API key secret is unavailable") {
+			t.Fatalf("reply = %q, want generic deployment secret unavailable message", reply)
+		}
+		if strings.Contains(reply, "SECRET_OPERATOR_UNSET_KEY") {
+			t.Fatalf("reply leaked deployment api_key_ref: %q", reply)
+		}
+	})
+}
+
 func TestConfirmPlanRequiresDraftAndPreventsDuplicateConfirmation(t *testing.T) {
 	ctx := context.Background()
 	f := newResponderFixture(t)

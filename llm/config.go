@@ -79,6 +79,9 @@ func (config ProviderConfig) Validate() error {
 	if config.Model == "" || config.Model != strings.TrimSpace(config.Model) {
 		return invalidConfig("model %q must be a non-empty name without surrounding spaces", config.Model)
 	}
+	if config.Provider == "custom" && config.APIKey == "" {
+		return nil
+	}
 	return config.APIKey.validate()
 }
 

@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -74,12 +76,16 @@ func TestConnection(ctx context.Context, config ProviderConfig, httpClient *http
 		}
 	}
 
-	apiKey, err := config.APIKey.Resolve()
-	if err != nil {
-		return TestResult{}, &ConnectionError{
-			Category: ConnectionErrSecretUnavailable,
-			Message:  fmt.Sprintf("API key secret is unavailable: %v", err),
-			Err:      err,
+	var apiKey string
+	if config.APIKey != "" {
+		var err error
+		apiKey, err = config.APIKey.Resolve()
+		if err != nil {
+			return TestResult{}, &ConnectionError{
+				Category: ConnectionErrSecretUnavailable,
+				Message:  fmt.Sprintf("API key secret is unavailable: %v", err),
+				Err:      err,
+			}
 		}
 	}
 
@@ -133,7 +139,9 @@ func testOpenAIConnection(ctx context.Context, config ProviderConfig, apiKey str
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 
 	raw, latency, connErr := doTestRequest(ctx, httpClient, req, config.Model, apiKey)
 	if connErr != nil {
@@ -264,7 +272,10 @@ func classifyTransportError(ctx context.Context, err error, apiKey string) *Conn
 }
 
 func classifyHTTPStatusError(statusCode int, body []byte, model, apiKey string) *ConnectionError {
-	detail := formatProviderErrorDetail(body, apiKey)
+	return classifyHTTPStatusDetail(statusCode, formatProviderErrorDetail(body, apiKey), model)
+}
+
+func classifyHTTPStatusDetail(statusCode int, detail, model string) *ConnectionError {
 	withDetail := func(base string) string {
 		if detail != "" {
 			return base + ": " + detail
@@ -304,5 +315,71 @@ func classifyHTTPStatusError(statusCode int, body []byte, model, apiKey string) 
 			Category: ConnectionErrProviderError,
 			Message:  withDetail(fmt.Sprintf("Model provider returned HTTP %d", statusCode)),
 		}
+	}
+}
+
+type providerStatusError struct {
+	StatusCode int
+	Detail     string
+	Model      string
+}
+
+func (e *providerStatusError) Error() string {
+	if e.Detail != "" {
+		return fmt.Sprintf("model provider returned status %d: %s", e.StatusCode, e.Detail)
+	}
+	return fmt.Sprintf("model provider returned status %d", e.StatusCode)
+}
+
+// ClassifyError maps a runtime provider error (from provider resolution or a model call) into a
+// secret-safe ConnectionError with a machine-readable category and actionable message.
+func ClassifyError(err error) *ConnectionError {
+	if err == nil {
+		return nil
+	}
+	var connErr *ConnectionError
+	if errors.As(err, &connErr) {
+		return connErr
+	}
+	if errors.Is(err, ErrInvalidProviderConfig) {
+		return &ConnectionError{
+			Category: ConnectionErrInvalidConfig,
+			Message:  err.Error(),
+			Err:      err,
+		}
+	}
+	if errors.Is(err, ErrSecretUnavailable) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return &ConnectionError{
+			Category: ConnectionErrSecretUnavailable,
+			Message:  fmt.Sprintf("API key secret is unavailable: %v", err),
+			Err:      err,
+		}
+	}
+	var statusErr *providerStatusError
+	if errors.As(err, &statusErr) {
+		classified := classifyHTTPStatusDetail(statusErr.StatusCode, statusErr.Detail, statusErr.Model)
+		classified.Err = err
+		return classified
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return &ConnectionError{
+			Category: ConnectionErrTimeout,
+			Message:  "Connection timed out while contacting the model provider.",
+			Err:      err,
+		}
+	}
+	var urlErr *url.Error
+	if errors.As(err, &netErr) || errors.As(err, &urlErr) {
+		return &ConnectionError{
+			Category: ConnectionErrUnreachable,
+			Message:  fmt.Sprintf("Could not reach model provider: %v", err),
+			Err:      err,
+		}
+	}
+	return &ConnectionError{
+		Category: ConnectionErrProviderError,
+		Message:  "Model provider returned an unexpected error.",
+		Err:      err,
 	}
 }

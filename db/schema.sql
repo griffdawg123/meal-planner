@@ -315,6 +315,7 @@ CREATE TABLE IF NOT EXISTS draft_dinner (
 
 -- A household's own model provider, overriding the deployment's.
 -- api_key_ref names where the API key is kept, never the key itself.
+-- Custom (e.g. local OpenAI-compatible) providers may leave api_key_ref blank.
 CREATE TABLE IF NOT EXISTS model_provider (
     household_id TEXT NOT NULL PRIMARY KEY
                       CHECK (household_id <> ''),
@@ -326,9 +327,15 @@ CREATE TABLE IF NOT EXISTS model_provider (
     model        TEXT NOT NULL
                       CHECK (model = trim(model) AND model <> ''),
     api_key_ref  TEXT NOT NULL
-                      CHECK (api_key_ref GLOB 'env:?*' OR api_key_ref GLOB 'file:/?*'),
+                      DEFAULT '',
     updated_at   TEXT NOT NULL
                       DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    CHECK (
+        api_key_ref GLOB 'env:?*'
+        OR api_key_ref GLOB 'file:/?*'
+        OR (provider = 'custom' AND api_key_ref = '')
+    ),
 
     FOREIGN KEY (household_id)
         REFERENCES household (id)
