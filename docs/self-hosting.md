@@ -30,15 +30,50 @@ for a Raspberry Pi.
 
 ## Configuration
 
-The program takes one flag and two environment variables. It reads no configuration file.
+The program takes flags and environment variables. It reads no configuration file.
 
 | Setting | Purpose | Default |
 | --- | --- | --- |
 | `-db PATH` | SQLite database file | `meal-planner.db` in the working directory |
+| `-web-addr ADDR` | Address to serve the web chat UI (e.g. `:8080`; disabled when empty) | unset |
 | `TELEGRAM_BOT_TOKEN` | Bot token itself | unset |
 | `TELEGRAM_BOT_TOKEN_FILE` | Path to a file containing the bot token | unset |
+| `SMTP_HOST` | Hostname or IP of the SMTP server for magic-link sign-in emails | unset |
+| `SMTP_PORT` | SMTP server port (`1..65535`) | `587` |
+| `SMTP_FROM` | Sender email address (required when `SMTP_HOST` is set) | unset |
+| `SMTP_USERNAME` | Optional SMTP authentication username | unset |
+| `SMTP_PASSWORD` | Direct SMTP password (convenient for local development) | unset |
+| `SMTP_PASSWORD_FILE` | Path to a file containing the SMTP password (**recommended** for self-hosting) | unset |
+| `SMTP_TLS_MODE` | TLS mode: `starttls`, `tls`, or `none` | `starttls` |
 
-Set at most one of the two token variables. The program writes its log to standard error.
+Set at most one of each `*_FILE` secret pair (`TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_TOKEN_FILE` and
+`SMTP_PASSWORD` / `SMTP_PASSWORD_FILE`). The program writes its log to standard error.
+
+### SMTP email delivery for magic-link sign-in
+
+When `-web-addr` is enabled and no `SMTP_*` environment variables are set, Meal Planner falls back
+to logging magic-link sign-in URLs to standard error (`web.LoggingMagicLinkSender`).
+
+To deliver sign-in links by email, set `SMTP_HOST` and `SMTP_FROM` (and optional authentication and
+TLS settings):
+
+- **`SMTP_TLS_MODE=starttls`** (default, typically port `587`): connects in plaintext and requires
+  the server to advertise `STARTTLS` before upgrading to TLS 1.2+. If the server does not advertise
+  `STARTTLS`, delivery fails rather than downgrading to plaintext.
+- **`SMTP_TLS_MODE=tls`** (typically port `465`): connects directly over implicit TLS 1.2+.
+- **`SMTP_TLS_MODE=none`**: connects in plaintext without TLS, intended only for local development
+  relays.
+
+If any `SMTP_*` variable is set with an incomplete or invalid configuration (for example,
+`SMTP_FROM` without `SMTP_HOST`, `SMTP_USERNAME` without a password, both `SMTP_PASSWORD` and
+`SMTP_PASSWORD_FILE` set, an unreadable or empty `SMTP_PASSWORD_FILE`, an out-of-range `SMTP_PORT`,
+or an unknown `SMTP_TLS_MODE`), the program fails fast at startup with status 1 instead of silently
+falling back to logging links.
+
+Store the SMTP password in a file and point `SMTP_PASSWORD_FILE` at it (using systemd credentials,
+Docker/Kubernetes secrets, or a `chmod 600` file). Surrounding whitespace, including a trailing
+newline, is trimmed. The password and magic-link URLs are never written to the SMTP sender's logs
+or error messages.
 
 ## Storage
 
