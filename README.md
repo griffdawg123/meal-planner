@@ -14,7 +14,9 @@ Issues can also be picked up, implemented, reviewed, and merged automatically. S
 
 ## Status
 
-Product definition. Implementation has not started.
+The MVP implementation is in progress. It currently provides SQLite-backed household data,
+web and Telegram identity flows, chat UI server, magic-link sign-in, Telegram polling, draft
+dinner planning, and OpenAI-compatible model-provider integration.
 
 ## Self-hosting
 
