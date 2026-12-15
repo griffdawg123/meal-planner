@@ -18,7 +18,10 @@ const (
 	maxResponseBodyBytes = 1 << 20 // 1 MiB
 	// maxStreamBodyBytes caps a streamed reply, whose event framing takes far more room than its
 	// content.
-	maxStreamBodyBytes  = 16 << 20 // 16 MiB
+	maxStreamBodyBytes = 16 << 20 // 16 MiB
+	// callDeadlineFactor times the configured timeout bounds a whole model call, which the
+	// timeout itself bounds only between reads.
+	callDeadlineFactor  = 4
 	maxErrorDetailBytes = 512
 	// intentMaxTokens caps an intent classification reply. The JSON answer needs well under 100
 	// tokens, so a model that reaches the cap is thinking aloud rather than answering.
@@ -44,7 +47,7 @@ var _ Provider = (*OpenAICompatibleProvider)(nil)
 // NewOpenAICompatibleProvider creates a Provider backed by an OpenAI-compatible Chat Completions
 // endpoint described by config. If httpClient is nil, a default client is used. Each call streams
 // the reply and fails when the provider sends nothing for config.Timeout(), so a slow model that
-// keeps sending tokens is never cut off. The API key is resolved from config.APIKey on each
+// keeps sending tokens is not cut off, or when the call runs past four times config.Timeout(). The API key is resolved from config.APIKey on each
 // request rather than stored on the provider, so secret rotation takes effect without restarting.
 func NewOpenAICompatibleProvider(config ProviderConfig, httpClient *http.Client) (*OpenAICompatibleProvider, error) {
 	if err := config.Validate(); err != nil {
@@ -151,11 +154,14 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 	}
 
 	// The timeout applies between reads rather than to the whole call, so a slow model that keeps
-	// streaming tokens is not cut off, while one that stops sending anything is (#392).
+	// streaming tokens is not cut off, while one that stops sending anything is (#392). A generous
+	// overall deadline still stops a model that streams without end, such as one repeating itself.
 	callCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	idle := time.AfterFunc(p.config.Timeout(), func() { cancel(errIdleTimeout) })
 	defer idle.Stop()
+	overall := time.AfterFunc(callDeadlineFactor*p.config.Timeout(), func() { cancel(errCallDeadline) })
+	defer overall.Stop()
 
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, p.endpointURL, bytes.NewReader(body))
 	if err != nil {
@@ -169,7 +175,7 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("call model provider: %w", redactError(idleTimeoutCause(callCtx, err), apiKey))
+		return "", fmt.Errorf("call model provider: %w", redactError(timeoutCause(callCtx, err), apiKey))
 	}
 	defer resp.Body.Close()
 	idle.Reset(p.config.Timeout())
@@ -178,7 +184,7 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		raw, err := io.ReadAll(io.LimitReader(respBody, maxResponseBodyBytes))
 		if err != nil {
-			return "", fmt.Errorf("read model provider response: %w", redactError(idleTimeoutCause(callCtx, err), apiKey))
+			return "", fmt.Errorf("read model provider response: %w", redactError(timeoutCause(callCtx, err), apiKey))
 		}
 		return "", &providerStatusError{
 			StatusCode: resp.StatusCode,
@@ -194,7 +200,7 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 		content, finishReason, err = readChatCompletion(respBody)
 	}
 	if err != nil {
-		return "", redactError(idleTimeoutCause(callCtx, err), apiKey)
+		return "", redactError(timeoutCause(callCtx, err), apiKey)
 	}
 	if finishReason == "length" {
 		return "", fmt.Errorf("%w: reached the token limit", ErrResponseTruncated)
@@ -279,11 +285,15 @@ func readChatCompletionStream(ctx context.Context, body io.Reader, apiKey string
 // the configured timeout. It wraps context.DeadlineExceeded so ClassifyError reports a timeout.
 var errIdleTimeout = fmt.Errorf("model provider sent nothing for the configured timeout: %w", context.DeadlineExceeded)
 
-// idleTimeoutCause returns errIdleTimeout in place of err when the call was cancelled because the
-// provider went quiet, since the HTTP client reports that only as a cancellation.
-func idleTimeoutCause(ctx context.Context, err error) error {
-	if errors.Is(context.Cause(ctx), errIdleTimeout) {
-		return fmt.Errorf("%w (%v)", errIdleTimeout, err)
+// errCallDeadline is the cause a model call is cancelled with when it runs past
+// callDeadlineFactor times the configured timeout, however steadily the provider streams.
+var errCallDeadline = fmt.Errorf("model call ran past its overall deadline: %w", context.DeadlineExceeded)
+
+// timeoutCause returns errIdleTimeout or errCallDeadline in place of err when the call was
+// cancelled for one of them, since the HTTP client reports that only as a cancellation.
+func timeoutCause(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); errors.Is(cause, errIdleTimeout) || errors.Is(cause, errCallDeadline) {
+		return fmt.Errorf("%w (%v)", cause, err)
 	}
 	return err
 }

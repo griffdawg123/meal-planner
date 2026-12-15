@@ -714,3 +714,35 @@ func TestOpenAICompatibleProvider_StreamTimeoutAppliesBetweenChunks(t *testing.T
 		}
 	})
 }
+
+func TestOpenAICompatibleProvider_StreamHasOverallDeadline(t *testing.T) {
+	// A model stuck repeating itself keeps every gap short, so only an overall deadline stops it.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"choices":[{"delta":{"content":"{\"title\":\"Soup\",\"steps\":["}}]}`)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+				writeSSE(w, `{"choices":[{"delta":{"content":"\"Stir.\","}}]}`)
+			}
+		}
+	}))
+	defer server.Close()
+
+	provider, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: "custom", BaseURL: server.URL + "/v1", Model: "chat", TimeoutSeconds: 1}, nil)
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+	}
+	start := time.Now()
+	_, err = provider.GenerateRecipe(context.Background(), llm.RecipeRequest{Dinner: household.DraftDinner{Title: "Soup"}, Portions: 1})
+	elapsed := time.Since(start)
+	// The overall deadline is four times the 1s timeout.
+	if elapsed < 3*time.Second || elapsed > 7*time.Second {
+		t.Fatalf("GenerateRecipe took %v, want about the 4s overall deadline", elapsed)
+	}
+	if connErr := llm.ClassifyError(err); connErr == nil || connErr.Category != llm.ConnectionErrTimeout {
+		t.Fatalf("GenerateRecipe error = %v, want category timeout", err)
+	}
+}
