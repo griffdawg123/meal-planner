@@ -213,10 +213,13 @@ func openDatabase(ctx context.Context, databasePath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("resolve database path: %w", err)
 	}
 
+	// Requests write from several pooled connections at once. The busy timeout makes a writer
+	// wait for the lock instead of failing with SQLITE_BUSY, and immediate transactions take the
+	// write lock at BEGIN, so a read-then-write transaction cannot deadlock on upgrading its lock.
 	dsn := (&url.URL{
 		Scheme:   "file",
 		Path:     absolutePath,
-		RawQuery: "_foreign_keys=on",
+		RawQuery: "_foreign_keys=on&_busy_timeout=5000&_txlock=immediate",
 	}).String()
 	database, err := sql.Open("sqlite", dsn)
 	if err != nil {
