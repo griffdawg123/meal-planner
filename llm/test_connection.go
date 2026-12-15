@@ -33,6 +33,7 @@ const (
 	ConnectionErrTimeout           ConnectionErrorCategory = "timeout"
 	ConnectionErrUnreachable       ConnectionErrorCategory = "unreachable"
 	ConnectionErrProviderError     ConnectionErrorCategory = "provider_error"
+	ConnectionErrTruncated         ConnectionErrorCategory = "truncated"
 )
 
 // ConnectionError is returned by TestConnection with a machine-readable category and a clear,
@@ -352,6 +353,13 @@ func ClassifyError(err error) *ConnectionError {
 		return &ConnectionError{
 			Category: ConnectionErrSecretUnavailable,
 			Message:  fmt.Sprintf("API key secret is unavailable: %v", err),
+			Err:      err,
+		}
+	}
+	if errors.Is(err, ErrResponseTruncated) {
+		return &ConnectionError{
+			Category: ConnectionErrTruncated,
+			Message:  "The model's reply was cut off before it finished. Turn off thinking for this model, or choose a smaller or faster model.",
 			Err:      err,
 		}
 	}

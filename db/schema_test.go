@@ -1431,3 +1431,63 @@ func TestApplySchemaUpgradesModelProviderOptionalAPIKeyRef(t *testing.T) {
 		t.Fatal("expected CHECK constraint error for custom provider with raw secret")
 	}
 }
+
+func TestApplySchemaAddsModelProviderTimeoutSeconds(t *testing.T) {
+	ctx := context.Background()
+	database, err := sql.Open("sqlite", ":memory:?_foreign_keys=on")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	// The model_provider table as it was before timeout_seconds existed.
+	if _, err := database.ExecContext(ctx, `
+		CREATE TABLE household (
+			id TEXT PRIMARY KEY CHECK (id <> ''),
+			name TEXT NOT NULL,
+			timezone TEXT NOT NULL,
+			created_by_member_id TEXT NOT NULL,
+			created_at TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE model_provider (
+			household_id TEXT NOT NULL PRIMARY KEY CHECK (household_id <> ''),
+			provider     TEXT NOT NULL DEFAULT '' CHECK (provider IN ('', 'openai', 'openrouter', 'anthropic', 'custom')),
+			base_url     TEXT NOT NULL CHECK (base_url = trim(base_url) AND base_url <> ''),
+			model        TEXT NOT NULL CHECK (model = trim(model) AND model <> ''),
+			api_key_ref  TEXT NOT NULL DEFAULT '',
+			updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+			CHECK (
+				api_key_ref GLOB 'env:?*'
+				OR api_key_ref GLOB 'file:/?*'
+				OR (provider = 'custom' AND api_key_ref = '')
+			),
+			FOREIGN KEY (household_id) REFERENCES household (id) ON DELETE CASCADE
+		) WITHOUT ROWID;
+		INSERT INTO household (id, name, timezone, created_by_member_id) VALUES ('hh-1', 'Local', 'UTC', 'm-1');
+		INSERT INTO model_provider (household_id, provider, base_url, model, api_key_ref)
+		VALUES ('hh-1', 'custom', 'http://localhost:8080/v1', 'chat', '');
+	`); err != nil {
+		t.Fatalf("seed pre-migration tables: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := mealdb.ApplySchema(ctx, database); err != nil {
+			t.Fatalf("ApplySchema run %d: %v", i+1, err)
+		}
+	}
+
+	var timeout int
+	var model string
+	if err := database.QueryRowContext(ctx, `SELECT model, timeout_seconds FROM model_provider WHERE household_id = 'hh-1'`).Scan(&model, &timeout); err != nil {
+		t.Fatalf("query upgraded row: %v", err)
+	}
+	if model != "chat" || timeout != 0 {
+		t.Fatalf("upgraded row = (model %q, timeout_seconds %d), want (chat, 0)", model, timeout)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE model_provider SET timeout_seconds = 180 WHERE household_id = 'hh-1'`); err != nil {
+		t.Fatalf("set timeout_seconds = 180: %v", err)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE model_provider SET timeout_seconds = -1 WHERE household_id = 'hh-1'`); err == nil {
+		t.Fatal("accepted a negative timeout_seconds")
+	}
+}

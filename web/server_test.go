@@ -876,6 +876,7 @@ func TestProviderEndpointsLifecycleAndSecurity(t *testing.T) {
 		BaseURL    string `json:"base_url"`
 		Model      string `json:"model"`
 		APIKeyRef  string `json:"api_key_ref"`
+		Timeout    int    `json:"timeout_seconds"`
 		Presets    []struct {
 			Name    string `json:"name"`
 			Label   string `json:"label"`
@@ -946,6 +947,7 @@ func TestProviderEndpointsLifecycleAndSecurity(t *testing.T) {
 		wantBaseURL string
 		wantModel   string
 		wantKeyRef  string
+		wantTimeout int
 	}{
 		{
 			name:        "openai preset auto-fills base_url",
@@ -979,6 +981,14 @@ func TestProviderEndpointsLifecycleAndSecurity(t *testing.T) {
 			wantModel:   "llama3.2",
 			wantKeyRef:  "env:LOCAL_LLM_KEY",
 		},
+		{
+			name:        "custom local provider with a longer timeout",
+			body:        `{"provider":"custom","base_url":"http://localhost:8080/v1","model":"chat","timeout_seconds":180}`,
+			wantProv:    "custom",
+			wantBaseURL: "http://localhost:8080/v1",
+			wantModel:   "chat",
+			wantTimeout: 180,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			putReq := httptest.NewRequest(http.MethodPut, "/api/provider", strings.NewReader(tc.body))
@@ -993,8 +1003,19 @@ func TestProviderEndpointsLifecycleAndSecurity(t *testing.T) {
 			if err := json.NewDecoder(putRec.Body).Decode(&resp); err != nil {
 				t.Fatalf("decode PUT payload: %v", err)
 			}
-			if !resp.Configured || resp.Source != "household" || resp.Provider != tc.wantProv || resp.BaseURL != tc.wantBaseURL || resp.Model != tc.wantModel || resp.APIKeyRef != tc.wantKeyRef {
-				t.Fatalf("PUT response = %+v, want provider=%q base_url=%q model=%q api_key_ref=%q", resp, tc.wantProv, tc.wantBaseURL, tc.wantModel, tc.wantKeyRef)
+			if !resp.Configured || resp.Source != "household" || resp.Provider != tc.wantProv || resp.BaseURL != tc.wantBaseURL || resp.Model != tc.wantModel || resp.APIKeyRef != tc.wantKeyRef || resp.Timeout != tc.wantTimeout {
+				t.Fatalf("PUT response = %+v, want provider=%q base_url=%q model=%q api_key_ref=%q timeout_seconds=%d", resp, tc.wantProv, tc.wantBaseURL, tc.wantModel, tc.wantKeyRef, tc.wantTimeout)
+			}
+			getReq := httptest.NewRequest(http.MethodGet, "/api/provider", nil)
+			getReq.AddCookie(aliceCookie)
+			getRec := httptest.NewRecorder()
+			srv.ServeHTTP(getRec, getReq)
+			var stored providerPayload
+			if err := json.NewDecoder(getRec.Body).Decode(&stored); err != nil {
+				t.Fatalf("decode GET payload: %v", err)
+			}
+			if stored.Timeout != tc.wantTimeout {
+				t.Fatalf("GET timeout_seconds = %d, want %d", stored.Timeout, tc.wantTimeout)
 			}
 		})
 	}
@@ -1048,6 +1069,10 @@ func TestProviderEndpointsLifecycleAndSecurity(t *testing.T) {
 		{
 			name: "custom without base_url rejected",
 			body: `{"provider":"custom","model":"llama3.2","api_key_ref":"env:LOCAL_LLM_KEY"}`,
+		},
+		{
+			name: "negative timeout rejected",
+			body: `{"provider":"custom","base_url":"http://localhost:8080/v1","model":"chat","timeout_seconds":-5}`,
 		},
 		{
 			name: "malformed JSON rejected",
@@ -1122,6 +1147,7 @@ func TestIndexIncludesProviderPanel(t *testing.T) {
 		`id="provider-base-url"`,
 		`id="provider-model"`,
 		`id="provider-api-key-ref"`,
+		`id="provider-timeout"`,
 		`id="provider-test"`,
 		`id="provider-reset"`,
 		`id="provider-feedback"`,

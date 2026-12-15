@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/household"
@@ -38,6 +39,8 @@ func TestProviderConfigValidate(t *testing.T) {
 		{"raw key in place of a reference", func(c *llm.ProviderConfig) { c.APIKey = "sk-secret" }},
 		{"relative file reference", func(c *llm.ProviderConfig) { c.APIKey = "file:secrets/key" }},
 		{"invalid environment variable name", func(c *llm.ProviderConfig) { c.APIKey = "env:sk-secret" }},
+		{"negative timeout", func(c *llm.ProviderConfig) { c.TimeoutSeconds = -1 }},
+		{"timeout over the maximum", func(c *llm.ProviderConfig) { c.TimeoutSeconds = llm.MaxProviderTimeoutSeconds + 1 }},
 	}
 	for _, test := range tests {
 		t.Run("rejects "+test.name, func(t *testing.T) {
@@ -52,6 +55,22 @@ func TestProviderConfigValidate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("timeout defaults to 60s and accepts longer local timeouts", func(t *testing.T) {
+		for _, tc := range []struct {
+			seconds int
+			want    time.Duration
+		}{{0, 60 * time.Second}, {180, 180 * time.Second}, {llm.MaxProviderTimeoutSeconds, time.Duration(llm.MaxProviderTimeoutSeconds) * time.Second}} {
+			config := valid
+			config.TimeoutSeconds = tc.seconds
+			if err := config.Validate(); err != nil {
+				t.Errorf("TimeoutSeconds %d: validate: %v", tc.seconds, err)
+			}
+			if got := config.Timeout(); got != tc.want {
+				t.Errorf("TimeoutSeconds %d: Timeout() = %v, want %v", tc.seconds, got, tc.want)
+			}
+		}
+	})
 
 	t.Run("allows blank API key ref for custom provider", func(t *testing.T) {
 		cfg := llm.ProviderConfig{
@@ -180,7 +199,7 @@ func TestProviderConfigFromEnv(t *testing.T) {
 func TestProviderConfigs(t *testing.T) {
 	ctx := context.Background()
 	deployment := llm.ProviderConfig{BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini", APIKey: "env:MODEL_PROVIDER_API_KEY"}
-	own := llm.ProviderConfig{BaseURL: "http://localhost:11434/v1", Model: "llama3.1:8b", APIKey: "file:/run/secrets/household-key"}
+	own := llm.ProviderConfig{BaseURL: "http://localhost:11434/v1", Model: "llama3.1:8b", APIKey: "file:/run/secrets/household-key", TimeoutSeconds: 180}
 
 	newHouseholds := func(t *testing.T) (*sql.DB, string, string) {
 		t.Helper()

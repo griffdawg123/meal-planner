@@ -10,7 +10,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
+
+// DefaultProviderTimeout bounds a model call when ProviderConfig.TimeoutSeconds is unset.
+const DefaultProviderTimeout = 60 * time.Second
+
+// MaxProviderTimeoutSeconds is the longest per-call timeout a provider config may set.
+const MaxProviderTimeoutSeconds = 600
 
 // ErrInvalidProviderConfig identifies a provider configuration that cannot be used as written.
 var ErrInvalidProviderConfig = errors.New("invalid model provider configuration")
@@ -47,6 +54,19 @@ type ProviderConfig struct {
 	Model string
 	// APIKey says where the API key is kept.
 	APIKey SecretRef
+	// TimeoutSeconds bounds each model call, from sending the request to reading the whole reply.
+	// Zero means DefaultProviderTimeout. Local models on modest hardware may need longer, such as
+	// 180.
+	TimeoutSeconds int
+}
+
+// Timeout returns how long a model call may take: TimeoutSeconds, or DefaultProviderTimeout when it
+// is unset.
+func (config ProviderConfig) Timeout() time.Duration {
+	if config.TimeoutSeconds <= 0 {
+		return DefaultProviderTimeout
+	}
+	return time.Duration(config.TimeoutSeconds) * time.Second
 }
 
 // SecretRef names where a secret is kept, as "env:NAME" for the environment variable NAME or
@@ -57,7 +77,8 @@ type SecretRef string
 
 // Validate reports whether config is usable: Provider is empty or a supported provider type,
 // BaseURL is an absolute http or https URL with no credentials, query, or fragment, Model is a
-// non-empty trimmed name, and APIKey is a valid reference. Otherwise it returns an error wrapping
+// non-empty trimmed name, TimeoutSeconds is between 0 and MaxProviderTimeoutSeconds, and APIKey
+// is a valid reference. Otherwise it returns an error wrapping
 // ErrInvalidProviderConfig that says what is wrong. It does not check that the secret is set.
 func (config ProviderConfig) Validate() error {
 	switch config.Provider {
@@ -78,6 +99,9 @@ func (config ProviderConfig) Validate() error {
 	}
 	if config.Model == "" || config.Model != strings.TrimSpace(config.Model) {
 		return invalidConfig("model %q must be a non-empty name without surrounding spaces", config.Model)
+	}
+	if config.TimeoutSeconds < 0 || config.TimeoutSeconds > MaxProviderTimeoutSeconds {
+		return invalidConfig("timeout must be between 0 (default %ds) and %d seconds", int(DefaultProviderTimeout/time.Second), MaxProviderTimeoutSeconds)
 	}
 	if config.Provider == "custom" && config.APIKey == "" {
 		return nil
@@ -189,15 +213,16 @@ func (p *ProviderConfigs) Save(ctx context.Context, householdID string, config P
 		return err
 	}
 	if _, err := p.database.ExecContext(ctx, `
-		INSERT INTO model_provider (household_id, provider, base_url, model, api_key_ref)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO model_provider (household_id, provider, base_url, model, api_key_ref, timeout_seconds)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (household_id) DO UPDATE SET
 			provider = excluded.provider,
 			base_url = excluded.base_url,
 			model = excluded.model,
 			api_key_ref = excluded.api_key_ref,
+			timeout_seconds = excluded.timeout_seconds,
 			updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-	`, householdID, config.Provider, config.BaseURL, config.Model, string(config.APIKey)); err != nil {
+	`, householdID, config.Provider, config.BaseURL, config.Model, string(config.APIKey), config.TimeoutSeconds); err != nil {
 		return fmt.Errorf("save model provider for household %q: %w", householdID, err)
 	}
 	return nil
@@ -220,8 +245,8 @@ func (p *ProviderConfigs) Delete(ctx context.Context, householdID string) error 
 func (p *ProviderConfigs) LookupForHousehold(ctx context.Context, householdID string) (ProviderConfig, ProviderSource, error) {
 	var config ProviderConfig
 	err := p.database.QueryRowContext(ctx, `
-		SELECT provider, base_url, model, api_key_ref FROM model_provider WHERE household_id = ?
-	`, householdID).Scan(&config.Provider, &config.BaseURL, &config.Model, &config.APIKey)
+		SELECT provider, base_url, model, api_key_ref, timeout_seconds FROM model_provider WHERE household_id = ?
+	`, householdID).Scan(&config.Provider, &config.BaseURL, &config.Model, &config.APIKey, &config.TimeoutSeconds)
 	switch {
 	case errors.Is(err, sql.ErrNoRows) && p.deployment != nil:
 		return *p.deployment, ProviderSourceDeployment, nil

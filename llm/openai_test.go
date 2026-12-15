@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/griffdawg123/meal-planner/household"
 	"github.com/griffdawg123/meal-planner/llm"
@@ -345,4 +347,169 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestOpenAICompatibleProvider_DisablesQwenThinkingForLocalProviders(t *testing.T) {
+	alice := household.Member{ID: "m-alice", Name: "Alice"}
+	intentReq := llm.IntentRequest{Message: "what's for dinner tonight", Sender: alice, Members: []household.Member{alice}, Today: "2026-12-15"}
+
+	type captured struct {
+		raw     map[string]json.RawMessage
+		user    string
+		maxToks int
+	}
+	newServer := func(t *testing.T, got *captured, content string) *httptest.Server {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Messages []struct {
+					Content string `json:"content"`
+				} `json:"messages"`
+				MaxTokens int `json:"max_tokens"`
+			}
+			data, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(data, &got.raw)
+			_ = json.Unmarshal(data, &body)
+			if len(body.Messages) == 2 {
+				got.user = body.Messages[1].Content
+			}
+			got.maxToks = body.MaxTokens
+			reply, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]string{"role": "assistant", "content": content}}}})
+			_, _ = w.Write(reply)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+
+	t.Run("custom provider classification sends enable_thinking=false, /no_think, and a token cap", func(t *testing.T) {
+		var got captured
+		// An empty think block is what Qwen3 emits for /no_think when chat_template_kwargs is ignored.
+		server := newServer(t, &got, "<think>\n\n</think>\n\n{\"kind\":\"unknown\"}")
+		provider, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: "custom", BaseURL: server.URL + "/v1", Model: "chat"}, server.Client())
+		if err != nil {
+			t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+		}
+		intent, err := provider.ClassifyIntent(context.Background(), intentReq)
+		if err != nil {
+			t.Fatalf("ClassifyIntent: %v", err)
+		}
+		if intent.Kind != llm.IntentUnknown {
+			t.Errorf("intent kind = %q, want unknown", intent.Kind)
+		}
+		if string(got.raw["chat_template_kwargs"]) != `{"enable_thinking":false}` {
+			t.Errorf("chat_template_kwargs = %s, want {\"enable_thinking\":false}", got.raw["chat_template_kwargs"])
+		}
+		if !strings.HasSuffix(strings.TrimSpace(got.user), "/no_think") {
+			t.Errorf("user prompt does not end with /no_think: %q", got.user)
+		}
+		if got.maxToks < 300 || got.maxToks > 500 {
+			t.Errorf("max_tokens = %d, want between 300 and 500", got.maxToks)
+		}
+	})
+
+	t.Run("recipe generation disables thinking without the classification token cap", func(t *testing.T) {
+		var got captured
+		server := newServer(t, &got, `{"title":"Soup","portions":1,"ingredients":[{"name":"leek","quantity":1,"unit":""}],"steps":["Cook."]}`)
+		provider, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{BaseURL: server.URL + "/v1", Model: "chat", APIKey: "env:UNUSED_LOCAL_KEY"}, server.Client())
+		if err != nil {
+			t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+		}
+		t.Setenv("UNUSED_LOCAL_KEY", "x")
+		if _, err := provider.GenerateRecipe(context.Background(), llm.RecipeRequest{Dinner: household.DraftDinner{Title: "Soup"}, Portions: 1}); err != nil {
+			t.Fatalf("GenerateRecipe: %v", err)
+		}
+		if string(got.raw["chat_template_kwargs"]) != `{"enable_thinking":false}` {
+			t.Errorf("chat_template_kwargs = %s, want {\"enable_thinking\":false}", got.raw["chat_template_kwargs"])
+		}
+		if _, ok := got.raw["max_tokens"]; ok {
+			t.Errorf("recipe request set max_tokens = %d, want unset", got.maxToks)
+		}
+	})
+
+	// OpenAI rejects request fields it does not recognize, so hosted presets get neither hint.
+	for _, provider := range []string{"openai", "openrouter"} {
+		t.Run(provider+" gets no Qwen-specific hints", func(t *testing.T) {
+			var got captured
+			server := newServer(t, &got, `{"kind":"unknown"}`)
+			t.Setenv("HOSTED_KEY", "sk-hosted")
+			p, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: provider, BaseURL: server.URL + "/v1", Model: "gpt-4o-mini", APIKey: "env:HOSTED_KEY"}, server.Client())
+			if err != nil {
+				t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+			}
+			if _, err := p.ClassifyIntent(context.Background(), intentReq); err != nil {
+				t.Fatalf("ClassifyIntent: %v", err)
+			}
+			if _, ok := got.raw["chat_template_kwargs"]; ok {
+				t.Errorf("hosted request sent chat_template_kwargs")
+			}
+			if strings.Contains(got.user, "/no_think") {
+				t.Errorf("hosted request user prompt contains /no_think: %q", got.user)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatibleProvider_ClassifyIntentReportsTruncatedReplies(t *testing.T) {
+	alice := household.Member{ID: "m-alice", Name: "Alice"}
+	intentReq := llm.IntentRequest{Message: "I'm away Friday", Sender: alice, Members: []household.Member{alice}, Today: "2026-12-15"}
+
+	for _, tc := range []struct {
+		name         string
+		finishReason string
+		content      string
+	}{
+		{"finish_reason length", "length", `<think>Okay, the user says they are away on Friday. Let me work out`},
+		{"JSON cut off mid-object", "stop", `{"kind":"mark_away","member_id":"m-al`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reply, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"finish_reason": tc.finishReason, "message": map[string]string{"role": "assistant", "content": tc.content}}}})
+				_, _ = w.Write(reply)
+			}))
+			defer server.Close()
+			provider, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: "custom", BaseURL: server.URL + "/v1", Model: "chat"}, server.Client())
+			if err != nil {
+				t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+			}
+			_, err = provider.ClassifyIntent(context.Background(), intentReq)
+			if !errors.Is(err, llm.ErrResponseTruncated) {
+				t.Fatalf("ClassifyIntent error = %v, want ErrResponseTruncated", err)
+			}
+			connErr := llm.ClassifyError(err)
+			if connErr.Category != llm.ConnectionErrTruncated {
+				t.Errorf("category = %q, want %q", connErr.Category, llm.ConnectionErrTruncated)
+			}
+			if !strings.Contains(connErr.Error(), "thinking") {
+				t.Errorf("message %q does not tell the user to turn off thinking", connErr.Error())
+			}
+		})
+	}
+}
+
+func TestOpenAICompatibleProvider_UsesConfiguredTimeout(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"kind\":\"unknown\"}"}}]}`))
+	}))
+	defer server.Close()
+	defer close(release)
+
+	// A nil client must take its timeout from the config; the 60s default would wait out the server.
+	provider, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: "custom", BaseURL: server.URL + "/v1", Model: "chat", TimeoutSeconds: 1}, nil)
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+	}
+	start := time.Now()
+	_, err = provider.ClassifyIntent(context.Background(), llm.IntentRequest{Message: "hi", Today: "2026-12-15"})
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("ClassifyIntent took %v, want the 1s configured timeout", elapsed)
+	}
+	if connErr := llm.ClassifyError(err); connErr == nil || connErr.Category != llm.ConnectionErrTimeout {
+		t.Fatalf("ClassifyIntent error = %v, want category timeout", err)
+	}
 }

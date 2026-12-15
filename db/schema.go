@@ -20,7 +20,29 @@ func ApplySchema(ctx context.Context, database *sql.DB) error {
 	if err := ensureModelProviderColumn(ctx, database); err != nil {
 		return err
 	}
-	return ensureModelProviderOptionalAPIKeyRef(ctx, database)
+	if err := ensureModelProviderOptionalAPIKeyRef(ctx, database); err != nil {
+		return err
+	}
+	// Runs after the table rebuild above, which predates this column and does not copy it.
+	return ensureModelProviderTimeoutSeconds(ctx, database)
+}
+
+func ensureModelProviderTimeoutSeconds(ctx context.Context, database *sql.DB) error {
+	var count int
+	if err := database.QueryRowContext(ctx, `
+		SELECT count(*) FROM pragma_table_info('model_provider') WHERE name = 'timeout_seconds'
+	`).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+	_, err := database.ExecContext(ctx, `
+		ALTER TABLE model_provider
+		ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 0
+		CHECK (timeout_seconds >= 0)
+	`)
+	return err
 }
 
 func ensureModelProviderColumn(ctx context.Context, database *sql.DB) error {
