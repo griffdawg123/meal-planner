@@ -13,18 +13,25 @@ import (
 	"github.com/google/uuid"
 	"github.com/griffdawg123/meal-planner/auth"
 	"github.com/griffdawg123/meal-planner/household"
+	"github.com/griffdawg123/meal-planner/llm"
 	"github.com/griffdawg123/meal-planner/recipe"
 	"github.com/griffdawg123/meal-planner/shoppinglist"
 )
 
 var datePattern = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}\b`)
 
+// ProviderResolver resolves the llm.Provider for a household. Returning
+// llm.ErrProviderNotConfigured (or a nil provider with nil error) disables LLM fallback for that
+// household.
+type ProviderResolver func(ctx context.Context, householdID string) (llm.Provider, error)
+
 // HouseholdResponder connects web chat messages to real household, planning, recipe, and
 // shopping-list operations, scoped to the authenticated principal's household.
 type HouseholdResponder struct {
-	households *household.Service
-	planner    *household.Planner
-	recipes    *recipe.Service
+	households      *household.Service
+	planner         *household.Planner
+	recipes         *recipe.Service
+	resolveProvider ProviderResolver
 
 	mu    sync.RWMutex
 	lists map[string]*shoppinglist.List
@@ -40,13 +47,49 @@ func NewHouseholdResponder(households *household.Service, planner *household.Pla
 	}
 }
 
+// WithProviderResolver configures an optional per-household LLM provider resolver for unmatched
+// free-text messages.
+func (r *HouseholdResponder) WithProviderResolver(resolver ProviderResolver) *HouseholdResponder {
+	r.resolveProvider = resolver
+	return r
+}
+
+// WithProvider configures a single LLM provider for all households.
+func (r *HouseholdResponder) WithProvider(provider llm.Provider) *HouseholdResponder {
+	if provider == nil {
+		r.resolveProvider = nil
+		return r
+	}
+	r.resolveProvider = func(_ context.Context, _ string) (llm.Provider, error) {
+		return provider, nil
+	}
+	return r
+}
+
+// WithProviderConfigs configures per-household provider resolution backed by configs.
+func (r *HouseholdResponder) WithProviderConfigs(configs *llm.ProviderConfigs) *HouseholdResponder {
+	if configs == nil {
+		r.resolveProvider = nil
+		return r
+	}
+	r.resolveProvider = func(ctx context.Context, householdID string) (llm.Provider, error) {
+		cfg, err := configs.ForHousehold(ctx, householdID)
+		if err != nil {
+			return nil, err
+		}
+		return llm.NewOpenAICompatibleProvider(cfg, nil)
+	}
+	return r
+}
+
 // Respond parses message and executes the corresponding household action for principal.
 func (r *HouseholdResponder) Respond(ctx context.Context, principal auth.Principal, message string) (string, error) {
 	trimmed := strings.TrimSpace(message)
-	lower := strings.ToLower(trimmed)
+	normalized := normalizeCommand(trimmed)
+	lower := strings.ToLower(normalized)
 
 	switch {
-	case lower == "help" || lower == "?":
+	case trimmed == "?" || lower == "help":
 		return helpText(), nil
 
 	case isViewPlanCommand(lower):
@@ -56,28 +99,138 @@ func (r *HouseholdResponder) Respond(ctx context.Context, principal auth.Princip
 		return r.handleConfirmPlan(ctx, principal)
 
 	case isAwayCommand(lower):
-		return r.handleAwayNights(ctx, principal, trimmed)
+		if !datePattern.MatchString(normalized) {
+			if reply, handled := r.tryLLMFallback(ctx, principal, normalized); handled {
+				return reply, nil
+			}
+		}
+		return r.handleAwayNights(ctx, principal, normalized)
 
 	case isReplaceDinnerCommand(lower):
-		return r.handleReplaceDinner(ctx, principal, trimmed)
+		if !datePattern.MatchString(normalized) {
+			if reply, handled := r.tryLLMFallback(ctx, principal, normalized); handled {
+				return reply, nil
+			}
+		}
+		return r.handleReplaceDinner(ctx, principal, normalized)
 
 	case isListRecipesCommand(lower):
 		return r.handleListRecipes(ctx, principal)
 
 	case isViewRecipeCommand(lower):
-		return r.handleViewRecipe(ctx, principal, trimmed)
+		return r.handleViewRecipe(ctx, principal, normalized)
 
 	case isViewShoppingListCommand(lower):
 		return r.handleViewShoppingList(principal), nil
 
 	case isCheckOffItemCommand(lower):
-		return r.handleCheckOffItem(principal, trimmed), nil
+		return r.handleCheckOffItem(principal, normalized), nil
 
 	case isAddShoppingItemCommand(lower):
-		return r.handleAddShoppingItem(principal, trimmed), nil
+		return r.handleAddShoppingItem(principal, normalized), nil
 
 	default:
-		return "I didn't understand that request. " + helpText(), nil
+		if reply, handled := r.tryLLMFallback(ctx, principal, normalized); handled {
+			return reply, nil
+		}
+		return unknownRequestReply(), nil
+	}
+}
+
+func unknownRequestReply() string {
+	return "I didn't understand that request. " + helpText()
+}
+
+func normalizeCommand(message string) string {
+	collapsed := strings.Join(strings.Fields(message), " ")
+	return strings.TrimSpace(strings.TrimRight(collapsed, "?.!"))
+}
+
+func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.Principal, message string) (string, bool) {
+	if r.resolveProvider == nil || message == "" {
+		return "", false
+	}
+	provider, err := r.resolveProvider(ctx, principal.HouseholdID)
+	if errors.Is(err, llm.ErrProviderNotConfigured) || (err == nil && provider == nil) {
+		return "", false
+	}
+	if err != nil {
+		return "Sorry, I couldn't process that right now. " + helpText(), true
+	}
+
+	members, err := r.households.ListMembers(ctx, principal.HouseholdID)
+	if err != nil {
+		return formatHouseholdError(err), true
+	}
+	sender := household.Member{ID: principal.MemberID, HouseholdID: principal.HouseholdID}
+	for _, m := range members {
+		if m.ID == principal.MemberID {
+			sender = m
+			break
+		}
+	}
+
+	req := llm.IntentRequest{
+		Message: message,
+		Sender:  sender,
+		Members: members,
+		Today:   time.Now().UTC().Format(time.DateOnly),
+	}
+
+	intent, err := provider.ClassifyIntent(ctx, req)
+	if err != nil {
+		return "Sorry, I couldn't process that right now. " + helpText(), true
+	}
+
+	switch intent.Kind {
+	case llm.IntentConfirmPlan:
+		if err := llm.ValidateIntent(req, intent); err != nil {
+			return unknownRequestReply(), true
+		}
+		reply, _ := r.handleConfirmPlan(ctx, principal)
+		return reply, true
+
+	case llm.IntentMarkAway:
+		change, err := llm.ChangeFor(req, intent)
+		if err != nil {
+			return unknownRequestReply(), true
+		}
+		away := change.(household.AwayNightChange)
+		if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+			return formatHouseholdError(err), true
+		}
+		if err := r.households.RecordAwayNights(ctx, principal.HouseholdID, away.MemberID, away.Nights...); err != nil {
+			return formatHouseholdError(err), true
+		}
+		if away.MemberID == principal.MemberID {
+			return fmt.Sprintf("Got it, I've marked you away on %s.", strings.Join(away.Nights, ", ")), true
+		}
+		targetName := away.MemberID
+		for _, m := range members {
+			if m.ID == away.MemberID && strings.TrimSpace(m.Name) != "" {
+				targetName = m.Name
+				break
+			}
+		}
+		return fmt.Sprintf("Got it, I've marked %s away on %s.", targetName, strings.Join(away.Nights, ", ")), true
+
+	case llm.IntentReplaceDinner:
+		change, err := llm.ChangeFor(req, intent)
+		if err != nil {
+			return unknownRequestReply(), true
+		}
+		rep := change.(household.ReplacementChange)
+		if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+			return formatHouseholdError(err), true
+		}
+		meal := r.resolveMeal(ctx, principal.HouseholdID, rep.Request)
+		if err := r.planner.ReviseDinner(ctx, principal.HouseholdID, rep.Night, meal); err != nil {
+			return formatHouseholdError(err), true
+		}
+		return fmt.Sprintf("Updated %s to %s.", rep.Night, meal.Title), true
+
+	default:
+		return unknownRequestReply(), true
 	}
 }
 
@@ -150,6 +303,10 @@ func (r *HouseholdResponder) handleReplaceDinner(ctx context.Context, principal 
 	}
 	if rest == "" {
 		return "Please specify the replacement meal, for example: replace " + night + " with Veggie Tacos", nil
+	}
+
+	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
 	}
 
 	meal := r.resolveMeal(ctx, principal.HouseholdID, rest)
@@ -323,15 +480,22 @@ func (r *HouseholdResponder) handleViewShoppingList(principal auth.Principal) st
 
 func (r *HouseholdResponder) handleAddShoppingItem(principal auth.Principal, message string) string {
 	name := stripCommandPrefix(message, []string{
+		"shopping list add ",
+		"add to the shopping list ",
+		"add to my shopping list ",
 		"add to shopping list ",
+		"add to the list ",
+		"add to my list ",
 		"add to list ",
 		"we are out of ",
 		"we're out of ",
 		"out of ",
 		"add ",
+		"put ",
 		"buy ",
 		"need ",
 	})
+	name = stripCommandSuffix(name, shoppingListAddSuffixes)
 	if name == "" {
 		return "Please tell me what item to add, for example: add dishwashing liquid"
 	}
@@ -365,11 +529,15 @@ func (r *HouseholdResponder) handleAddShoppingItem(principal auth.Principal, mes
 
 func (r *HouseholdResponder) handleCheckOffItem(principal auth.Principal, message string) string {
 	name := stripCommandPrefix(message, []string{
+		"shopping list check off ",
+		"shopping list check ",
 		"check off ",
 		"check ",
+		"mark ",
 		"bought ",
 		"got ",
 	})
+	name = stripCommandSuffix(name, shoppingListCheckSuffixes)
 	if name == "" {
 		return "Please tell me which item to check off, for example: check dishwashing liquid"
 	}
@@ -390,9 +558,46 @@ func (r *HouseholdResponder) handleCheckOffItem(principal auth.Principal, messag
 	return fmt.Sprintf("I couldn't find %q on your shopping list.", name)
 }
 
+var shoppingListAddSuffixes = []string{
+	" to the shopping list",
+	" to my shopping list",
+	" to shopping list",
+	" to the list",
+	" to my list",
+	" to list",
+	" on the shopping list",
+	" on my shopping list",
+	" on shopping list",
+	" on the list",
+	" on my list",
+	" on list",
+}
+
+var shoppingListCheckSuffixes = []string{
+	" off the shopping list",
+	" off my shopping list",
+	" off shopping list",
+	" off the list",
+	" off my list",
+	" off list",
+	" from the shopping list",
+	" from my shopping list",
+	" from shopping list",
+	" from the list",
+	" from my list",
+	" from list",
+	" as bought",
+	" as done",
+	" bought",
+	" done",
+}
+
 func isViewPlanCommand(lower string) bool {
 	switch lower {
-	case "plan", "draft", "show plan", "view plan", "current plan", "show draft", "view draft", "menu", "what's for dinner", "whats for dinner":
+	case "plan", "draft", "show plan", "view plan", "current plan",
+		"show current plan", "view current plan",
+		"show draft", "view draft", "show current draft", "view current draft",
+		"menu", "what's for dinner", "whats for dinner":
 		return true
 	}
 	return false
@@ -437,25 +642,59 @@ func isViewRecipeCommand(lower string) bool {
 
 func isViewShoppingListCommand(lower string) bool {
 	switch lower {
-	case "shopping list", "show shopping list", "view shopping list", "groceries", "list":
+	case "shopping list",
+		"show shopping list", "show my shopping list", "show the shopping list",
+		"view shopping list", "view my shopping list", "view the shopping list",
+		"what's on shopping list", "what's on the shopping list", "what's on my shopping list",
+		"whats on shopping list", "whats on the shopping list", "whats on my shopping list",
+		"groceries", "list":
 		return true
 	}
 	return false
 }
 
 func isAddShoppingItemCommand(lower string) bool {
-	for _, prefix := range []string{"add ", "buy ", "need ", "we are out of ", "we're out of ", "out of "} {
+	for _, prefix := range []string{
+		"shopping list add ",
+		"add ",
+		"buy ",
+		"need ",
+		"we are out of ",
+		"we're out of ",
+		"out of ",
+	} {
 		if strings.HasPrefix(lower, prefix) {
 			return true
+		}
+	}
+	if strings.HasPrefix(lower, "put ") {
+		for _, suffix := range shoppingListAddSuffixes {
+			if strings.HasSuffix(lower, suffix) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func isCheckOffItemCommand(lower string) bool {
-	for _, prefix := range []string{"check off ", "check ", "bought ", "got "} {
+	for _, prefix := range []string{
+		"shopping list check off ",
+		"shopping list check ",
+		"check off ",
+		"check ",
+		"bought ",
+		"got ",
+	} {
 		if strings.HasPrefix(lower, prefix) {
 			return true
+		}
+	}
+	if strings.HasPrefix(lower, "mark ") {
+		for _, suffix := range []string{" as bought", " as done", " bought", " done"} {
+			if strings.HasSuffix(lower, suffix) {
+				return true
+			}
 		}
 	}
 	return false
@@ -466,6 +705,16 @@ func stripCommandPrefix(message string, prefixes []string) string {
 	for _, p := range prefixes {
 		if strings.HasPrefix(lower, p) {
 			return strings.TrimSpace(message[len(p):])
+		}
+	}
+	return strings.TrimSpace(message)
+}
+
+func stripCommandSuffix(message string, suffixes []string) string {
+	lower := strings.ToLower(message)
+	for _, s := range suffixes {
+		if strings.HasSuffix(lower, s) {
+			return strings.TrimSpace(message[:len(message)-len(s)])
 		}
 	}
 	return strings.TrimSpace(message)

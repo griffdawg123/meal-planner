@@ -19,6 +19,7 @@ import (
 	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/household"
+	"github.com/griffdawg123/meal-planner/llm"
 	"github.com/griffdawg123/meal-planner/recipe"
 	"github.com/griffdawg123/meal-planner/telegram"
 	"github.com/griffdawg123/meal-planner/web"
@@ -67,7 +68,10 @@ func main() {
 		if err != nil {
 			log.Fatalf("load smtp config: %v", err)
 		}
-		webServer := newWebServer(database, magicLinkSender)
+		webServer, err := newWebServer(database, magicLinkSender)
+		if err != nil {
+			log.Fatalf("initialize web server: %v", err)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -113,14 +117,26 @@ func loadMagicLinkSender() (web.MagicLinkSender, error) {
 	return sender, nil
 }
 
-func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) *web.Server {
+func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.Server, error) {
+	var deployment *llm.ProviderConfig
+	cfg, err := llm.ProviderConfigFromEnv()
+	if errors.Is(err, llm.ErrProviderNotConfigured) {
+		log.Printf("no deployment LLM provider configured: %v", err)
+	} else if err != nil {
+		return nil, fmt.Errorf("load model provider config: %w", err)
+	} else {
+		deployment = &cfg
+	}
+	providerConfigs := llm.NewProviderConfigs(database, deployment)
+
 	authentication := auth.NewService(database)
 	households := household.NewService(database)
 	recipes := recipe.NewService(database)
 	events := &household.DraftPlanEvents{}
 	planner := household.NewPlanner(households, events)
 
-	responder := web.NewHouseholdResponder(households, planner, recipes)
+	responder := web.NewHouseholdResponder(households, planner, recipes).
+		WithProviderConfigs(providerConfigs)
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
@@ -131,7 +147,7 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) *web.Se
 		server.PostAssistantMessage(event.HouseholdID, web.FormatDraftPlan(event.Dinners))
 		return nil
 	})
-	return server
+	return server, nil
 }
 
 func runWebServer(ctx context.Context, addr string, handler http.Handler) error {
