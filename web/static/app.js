@@ -484,7 +484,10 @@
         providerFeedback.classList.add("error");
       } else {
         renderProvider(data);
-        providerFeedback.textContent = "Reverted to deployment default.";
+        providerFeedback.textContent =
+          data.source === "none"
+            ? "Household model provider cleared."
+            : "Reverted to deployment default.";
         providerFeedback.classList.add("success");
       }
     } catch {
