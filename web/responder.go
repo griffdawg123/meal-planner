@@ -220,6 +220,9 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 			return unknownRequestReply(), true
 		}
 		rep := change.(household.ReplacementChange)
+		if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+			return formatHouseholdError(err), true
+		}
 		meal := r.resolveMeal(ctx, principal.HouseholdID, rep.Request)
 		if err := r.planner.ReviseDinner(ctx, principal.HouseholdID, rep.Night, meal); err != nil {
 			return formatHouseholdError(err), true
@@ -300,6 +303,10 @@ func (r *HouseholdResponder) handleReplaceDinner(ctx context.Context, principal 
 	}
 	if rest == "" {
 		return "Please specify the replacement meal, for example: replace " + night + " with Veggie Tacos", nil
+	}
+
+	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
 	}
 
 	meal := r.resolveMeal(ctx, principal.HouseholdID, rest)

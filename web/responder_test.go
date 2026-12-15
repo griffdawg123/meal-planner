@@ -307,6 +307,34 @@ func TestLLMFallbackReplaceDinnerAndHardConstraint(t *testing.T) {
 			t.Fatalf("draft dinner mutated to %q despite hard constraint", d.Title)
 		}
 	}
+
+	// Member from another household is rejected by AuthorizeMember without mutating the draft.
+	otherHH, err := f.households.CreateHousehold(ctx, "Other", "UTC", "Sam")
+	if err != nil {
+		t.Fatalf("create other household: %v", err)
+	}
+	otherMembers, err := f.households.ListMembers(ctx, otherHH.ID)
+	if err != nil || len(otherMembers) == 0 {
+		t.Fatalf("list other members: %v", err)
+	}
+	unauth := auth.Principal{HouseholdID: f.hh.ID, MemberID: otherMembers[0].ID}
+	nextRequest = "Mushroom Risotto"
+	reply, err = f.responder.Respond(ctx, unauth, "swap Thursday to Mushroom Risotto")
+	if err != nil {
+		t.Fatalf("unauth replace error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "permission") {
+		t.Fatalf("unauth replace reply = %q, want permission denied", reply)
+	}
+	dinners, err = f.households.DraftDinners(ctx, f.hh.ID)
+	if err != nil {
+		t.Fatalf("DraftDinners: %v", err)
+	}
+	for _, d := range dinners {
+		if d.Night == "2026-04-21" && d.Title != "Veggie Tacos" {
+			t.Fatalf("draft dinner mutated to %q by unauthorized member", d.Title)
+		}
+	}
 }
 
 func TestLLMFallbackConfirmPlanAndPermissions(t *testing.T) {
