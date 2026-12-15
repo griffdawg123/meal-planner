@@ -80,9 +80,11 @@
             id="register-timezone"
             name="timezone"
             type="text"
+            list="register-timezone-list"
             placeholder="UTC"
             required
           >
+          <datalist id="register-timezone-list"></datalist>
           <button id="register-submit" type="submit" class="btn-primary">Create household</button>
           <p id="register-feedback" class="feedback" role="status" aria-live="polite"></p>
         </form>
@@ -197,6 +199,8 @@
           <p>No messages yet. Say hello to start planning your meals.</p>
         </div>
       </main>
+
+      <p id="chat-feedback" class="chat-feedback feedback error hidden" role="alert" aria-live="assertive"></p>
 
       <form id="chat-form" class="chat-composer" autocomplete="off">
         <label for="chat-input" class="sr-only">Message</label>

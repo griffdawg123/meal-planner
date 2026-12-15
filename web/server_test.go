@@ -121,8 +121,11 @@ func TestIndexAndStaticAssets(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Errorf("GET / Content-Type = %q, want text/html", ct)
 	}
-	if !strings.Contains(rec.Body.String(), "signin-form") || !strings.Contains(rec.Body.String(), "chat-form") {
-		t.Errorf("GET / body missing expected sign-in and chat elements")
+	body := rec.Body.String()
+	for _, want := range []string{"signin-form", "chat-form", "chat-feedback", "register-timezone-list"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / body missing expected element %q", want)
+		}
 	}
 
 	for _, asset := range []string{"/static/style.css", "/static/app.js"} {
