@@ -63,7 +63,11 @@ func main() {
 	errCh := make(chan error, 2)
 
 	if *webAddr != "" {
-		webServer := newWebServer(database)
+		magicLinkSender, err := loadMagicLinkSender()
+		if err != nil {
+			log.Fatalf("load smtp config: %v", err)
+		}
+		webServer := newWebServer(database, magicLinkSender)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -92,7 +96,24 @@ func main() {
 	}
 }
 
-func newWebServer(database *sql.DB) *web.Server {
+func loadMagicLinkSender() (web.MagicLinkSender, error) {
+	cfg, err := web.SMTPConfigFromEnv()
+	if errors.Is(err, web.ErrSMTPNotConfigured) {
+		log.Printf("smtp not configured; magic-link sign-in URLs will be logged to stderr")
+		return web.LoggingMagicLinkSender, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sender, err := web.NewSMTPMagicLinkSender(cfg)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("smtp magic-link delivery enabled: host=%s port=%d tls=%s from=%s", cfg.Host, cfg.Port, cfg.TLSMode, cfg.From)
+	return sender, nil
+}
+
+func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) *web.Server {
 	authentication := auth.NewService(database)
 	households := household.NewService(database)
 	recipes := recipe.NewService(database)
@@ -103,7 +124,7 @@ func newWebServer(database *sql.DB) *web.Server {
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
-		MagicLinkSender: web.LoggingMagicLinkSender,
+		MagicLinkSender: magicLinkSender,
 		Responder:       responder,
 	})
 	events.Subscribe(func(_ context.Context, event household.DraftPlanCreated) error {
