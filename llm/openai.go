@@ -62,7 +62,7 @@ func (p *OpenAICompatibleProvider) GenerateRecipe(ctx context.Context, request R
 
 	var payload recipeJSON
 	if err := decodeModelJSON(content, &payload); err != nil {
-		return Recipe{}, fmt.Errorf("generate recipe: parse model JSON: %w", err)
+		return Recipe{}, fmt.Errorf("generate recipe: %w", err)
 	}
 
 	ingredients := make([]Ingredient, len(payload.Ingredients))
@@ -95,7 +95,7 @@ func (p *OpenAICompatibleProvider) ClassifyIntent(ctx context.Context, request I
 
 	var payload intentJSON
 	if err := decodeModelJSON(content, &payload); err != nil {
-		return Intent{}, fmt.Errorf("classify intent: parse model JSON: %w", err)
+		return Intent{}, fmt.Errorf("classify intent: %w", err)
 	}
 
 	return Intent{
@@ -107,7 +107,8 @@ func (p *OpenAICompatibleProvider) ClassifyIntent(ctx context.Context, request I
 }
 
 // chatCompletion sends one system and user prompt and returns the reply's content. maxTokens caps the
-// reply when positive. A reply the provider stopped at its token limit returns ErrResponseTruncated.
+// reply when positive, and only for providers that get the thinking hints: hosted OpenAI reasoning
+// models reject max_tokens. A reply the provider stopped at its token limit returns ErrResponseTruncated.
 func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
 	var apiKey string
 	if p.config.APIKey != "" {
@@ -124,7 +125,6 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userPrompt},
 		},
-		MaxTokens:      maxTokens,
 		ResponseFormat: &responseFormat{Type: "json_object"},
 	}
 	if sendsThinkingHints(p.config) {
@@ -132,6 +132,7 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 		// minutes and its whole token budget before answering (#390). llama-server and vLLM read
 		// chat_template_kwargs; /no_think covers servers that ignore it.
 		request.ChatTemplateKwargs = &chatTemplateKwargs{EnableThinking: false}
+		request.MaxTokens = maxTokens
 		request.Messages[1].Content = strings.TrimRight(userPrompt, "\n") + "\n" + noThinkDirective
 	}
 	body, err := json.Marshal(request)
@@ -228,7 +229,8 @@ func sendsThinkingHints(config ProviderConfig) bool {
 	case "custom":
 		return true
 	case "":
-		return config.BaseURL != OpenAIPreset.BaseURL && config.BaseURL != OpenRouterPreset.BaseURL
+		baseURL := strings.TrimRight(config.BaseURL, "/")
+		return baseURL != OpenAIPreset.BaseURL && baseURL != OpenRouterPreset.BaseURL
 	default:
 		return false
 	}

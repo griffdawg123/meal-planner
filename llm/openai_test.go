@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -427,12 +428,42 @@ func TestOpenAICompatibleProvider_DisablesQwenThinkingForLocalProviders(t *testi
 	})
 
 	// OpenAI rejects request fields it does not recognize, so hosted presets get neither hint.
+	// max_tokens is withheld too: OpenAI reasoning models reject it in favour of max_completion_tokens.
 	for _, provider := range []string{"openai", "openrouter"} {
 		t.Run(provider+" gets no Qwen-specific hints", func(t *testing.T) {
 			var got captured
 			server := newServer(t, &got, `{"kind":"unknown"}`)
 			t.Setenv("HOSTED_KEY", "sk-hosted")
 			p, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: provider, BaseURL: server.URL + "/v1", Model: "gpt-4o-mini", APIKey: "env:HOSTED_KEY"}, server.Client())
+			if err != nil {
+				t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+			}
+			if _, err := p.ClassifyIntent(context.Background(), intentReq); err != nil {
+				t.Fatalf("ClassifyIntent: %v", err)
+			}
+			if _, ok := got.raw["chat_template_kwargs"]; ok {
+				t.Errorf("hosted request sent chat_template_kwargs")
+			}
+			if strings.Contains(got.user, "/no_think") {
+				t.Errorf("hosted request user prompt contains /no_think: %q", got.user)
+			}
+			if _, ok := got.raw["max_tokens"]; ok {
+				t.Errorf("hosted request sent max_tokens = %d", got.maxToks)
+			}
+		})
+	}
+
+	// A blank provider is recognised as hosted by its base URL, with or without a trailing slash.
+	for _, baseURL := range []string{"https://api.openai.com/v1", "https://api.openai.com/v1/", "https://openrouter.ai/api/v1/"} {
+		t.Run("blank provider at "+baseURL+" gets no hints", func(t *testing.T) {
+			var got captured
+			server := newServer(t, &got, `{"kind":"unknown"}`)
+			t.Setenv("HOSTED_KEY", "sk-hosted")
+			// The server stands in for the hosted API; only the config's base URL decides the hints.
+			client := server.Client()
+			target := server.URL
+			client.Transport = rewriteHost{target: target, next: client.Transport}
+			p, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{BaseURL: baseURL, Model: "gpt-4o-mini", APIKey: "env:HOSTED_KEY"}, client)
 			if err != nil {
 				t.Fatalf("NewOpenAICompatibleProvider: %v", err)
 			}
@@ -512,4 +543,20 @@ func TestOpenAICompatibleProvider_UsesConfiguredTimeout(t *testing.T) {
 	if connErr := llm.ClassifyError(err); connErr == nil || connErr.Category != llm.ConnectionErrTimeout {
 		t.Fatalf("ClassifyIntent error = %v, want category timeout", err)
 	}
+}
+
+// rewriteHost sends every request to target, so a test can configure a real hosted base URL.
+type rewriteHost struct {
+	target string
+	next   http.RoundTripper
+}
+
+func (r rewriteHost) RoundTrip(req *http.Request) (*http.Response, error) {
+	u, err := url.Parse(r.target)
+	if err != nil {
+		return nil, err
+	}
+	req = req.Clone(req.Context())
+	req.URL.Scheme, req.URL.Host, req.Host = u.Scheme, u.Host, u.Host
+	return r.next.RoundTrip(req)
 }
