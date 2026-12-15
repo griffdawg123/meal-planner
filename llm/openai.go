@@ -209,6 +209,7 @@ func stripCodeFence(s string) string {
 type chatCompletionRequest struct {
 	Model          string          `json:"model"`
 	Messages       []chatMessage   `json:"messages"`
+	MaxTokens      int             `json:"max_tokens,omitempty"`
 	ResponseFormat *responseFormat `json:"response_format,omitempty"`
 }
 
@@ -222,6 +223,7 @@ type responseFormat struct {
 }
 
 type chatCompletionResponse struct {
+	Model   string `json:"model,omitempty"`
 	Choices []struct {
 		Message chatMessage `json:"message"`
 	} `json:"choices"`

@@ -181,6 +181,7 @@ type anthropicMessage struct {
 }
 
 type anthropicMessagesResponse struct {
+	Model   string                  `json:"model,omitempty"`
 	Content []anthropicContentBlock `json:"content"`
 }
 
