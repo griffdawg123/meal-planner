@@ -20,11 +20,30 @@ func TestOpenAIPreset(t *testing.T) {
 	}
 }
 
+func TestOpenRouterPreset(t *testing.T) {
+	if llm.OpenRouterPreset.Name != "openrouter" {
+		t.Errorf("name: got %q, want %q", llm.OpenRouterPreset.Name, "openrouter")
+	}
+	if llm.OpenRouterPreset.BaseURL != "https://openrouter.ai/api/v1" {
+		t.Errorf("base URL: got %q, want %q", llm.OpenRouterPreset.BaseURL, "https://openrouter.ai/api/v1")
+	}
+	if llm.OpenRouterPreset.AuthStyle != llm.AuthBearer {
+		t.Errorf("auth style: got %q, want %q", llm.OpenRouterPreset.AuthStyle, llm.AuthBearer)
+	}
+}
+
 func TestPresetLookup(t *testing.T) {
 	for _, name := range []string{"openai", "OpenAI", " OPENAI "} {
 		got, ok := llm.Preset(name)
 		if !ok || got != llm.OpenAIPreset {
 			t.Errorf("Preset(%q): got %+v, %v; want %+v, true", name, got, ok, llm.OpenAIPreset)
+		}
+	}
+
+	for _, name := range []string{"openrouter", "OpenRouter", " OPENROUTER "} {
+		got, ok := llm.Preset(name)
+		if !ok || got != llm.OpenRouterPreset {
+			t.Errorf("Preset(%q): got %+v, %v; want %+v, true", name, got, ok, llm.OpenRouterPreset)
 		}
 	}
 
@@ -77,6 +96,54 @@ func TestOpenAIPresetConfig(t *testing.T) {
 				t.Fatalf("Config: got error %v, want %v", err, llm.ErrInvalidProviderConfig)
 			}
 			if strings.Contains(err.Error(), "sk-secret") {
+				t.Errorf("error reveals the secret: %v", err)
+			}
+		})
+	}
+}
+
+func TestOpenRouterPresetConfig(t *testing.T) {
+	t.Run("pre-fills base URL and builds a valid ProviderConfig", func(t *testing.T) {
+		got, err := llm.OpenRouterPreset.Config("openai/gpt-4o-mini", "env:OPENROUTER_API_KEY")
+		want := llm.ProviderConfig{
+			BaseURL: "https://openrouter.ai/api/v1",
+			Model:   "openai/gpt-4o-mini",
+			APIKey:  "env:OPENROUTER_API_KEY",
+		}
+		if err != nil || got != want {
+			t.Fatalf("Config: got %+v, %v; want %+v", got, err, want)
+		}
+	})
+
+	t.Run("accepts a file secret reference", func(t *testing.T) {
+		got, err := llm.OpenRouterPreset.Config("anthropic/claude-3.5-sonnet", "file:/run/secrets/openrouter-key")
+		want := llm.ProviderConfig{
+			BaseURL: "https://openrouter.ai/api/v1",
+			Model:   "anthropic/claude-3.5-sonnet",
+			APIKey:  "file:/run/secrets/openrouter-key",
+		}
+		if err != nil || got != want {
+			t.Fatalf("Config: got %+v, %v; want %+v", got, err, want)
+		}
+	})
+
+	invalid := []struct {
+		name   string
+		model  string
+		apiKey llm.SecretRef
+	}{
+		{"missing API key", "openai/gpt-4o-mini", ""},
+		{"raw API key instead of secret reference", "openai/gpt-4o-mini", "sk-or-secret"},
+		{"blank model", " ", "env:OPENROUTER_API_KEY"},
+		{"untrimmed model", "openai/gpt-4o-mini ", "env:OPENROUTER_API_KEY"},
+	}
+	for _, test := range invalid {
+		t.Run("rejects "+test.name, func(t *testing.T) {
+			_, err := llm.OpenRouterPreset.Config(test.model, test.apiKey)
+			if !errors.Is(err, llm.ErrInvalidProviderConfig) {
+				t.Fatalf("Config: got error %v, want %v", err, llm.ErrInvalidProviderConfig)
+			}
+			if strings.Contains(err.Error(), "sk-or-secret") {
 				t.Errorf("error reveals the secret: %v", err)
 			}
 		})
