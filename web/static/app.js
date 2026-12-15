@@ -14,10 +14,12 @@
   const registerMemberInput = document.getElementById("register-member-name");
   const registerEmailInput = document.getElementById("register-email");
   const registerTimezoneInput = document.getElementById("register-timezone");
+  const registerTimezoneList = document.getElementById("register-timezone-list");
   const registerSubmit = document.getElementById("register-submit");
   const registerFeedback = document.getElementById("register-feedback");
   const messageList = document.getElementById("message-list");
   const emptyState = document.getElementById("empty-state");
+  const chatFeedback = document.getElementById("chat-feedback");
   const chatForm = document.getElementById("chat-form");
   const chatInput = document.getElementById("chat-input");
   const chatSubmit = document.getElementById("chat-submit");
@@ -51,6 +53,21 @@
   };
   let presetBaseURLs = { ...defaultPresetBaseURLs };
 
+  const fallbackTimezones = [
+    "UTC",
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "Europe/London",
+    "Europe/Paris",
+    "Europe/Berlin",
+    "Asia/Tokyo",
+    "Asia/Singapore",
+    "Australia/Sydney",
+    "Pacific/Auckland",
+  ];
+
   function detectTimezone() {
     try {
       const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -58,6 +75,64 @@
     } catch {
       return "UTC";
     }
+  }
+
+  function isValidTimezone(tz) {
+    if (!tz || typeof tz !== "string") {
+      return false;
+    }
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone: tz });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function populateTimezoneOptions() {
+    if (!registerTimezoneList) {
+      return;
+    }
+    let zones = fallbackTimezones;
+    if (typeof Intl.supportedValuesOf === "function") {
+      try {
+        const supported = Intl.supportedValuesOf("timeZone");
+        if (Array.isArray(supported) && supported.length > 0) {
+          zones = supported;
+        }
+      } catch {
+        zones = fallbackTimezones;
+      }
+    }
+    const detected = detectTimezone();
+    const seen = new Set();
+    const allZones = [detected, "UTC", ...zones];
+    registerTimezoneList.innerHTML = "";
+    allZones.forEach((tz) => {
+      if (!tz || seen.has(tz)) {
+        return;
+      }
+      seen.add(tz);
+      const option = document.createElement("option");
+      option.value = tz;
+      registerTimezoneList.appendChild(option);
+    });
+  }
+
+  function setChatError(message) {
+    if (!chatFeedback) {
+      return;
+    }
+    chatFeedback.textContent = message;
+    chatFeedback.classList.remove("hidden");
+  }
+
+  function clearChatError() {
+    if (!chatFeedback) {
+      return;
+    }
+    chatFeedback.textContent = "";
+    chatFeedback.classList.add("hidden");
   }
 
   function setAuthTab(mode) {
@@ -92,12 +167,14 @@
     signinView.classList.remove("hidden");
     closeMembersPanel();
     closeProviderPanel();
+    clearChatError();
     clearMessages();
   }
 
   function showChat(messages) {
     signinView.classList.add("hidden");
     chatView.classList.remove("hidden");
+    clearChatError();
     renderMessages(messages);
     chatInput.focus();
   }
@@ -182,6 +259,7 @@
 
   chatForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    clearChatError();
     const text = chatInput.value.trim();
     if (!text) {
       return;
@@ -200,10 +278,11 @@
         showSignIn();
         return;
       }
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        setChatError(data.error || "Could not send message. Please try again.");
         return;
       }
-      const data = await res.json();
       chatInput.value = "";
       if (data.message) {
         appendMessage(data.message);
@@ -211,6 +290,8 @@
       if (data.reply) {
         appendMessage(data.reply);
       }
+    } catch {
+      setChatError("Network error. Please try again.");
     } finally {
       chatInput.disabled = false;
       chatSubmit.disabled = false;
@@ -246,6 +327,12 @@
       registerFeedback.classList.add("error");
       return;
     }
+    if (!isValidTimezone(timezone)) {
+      registerFeedback.textContent =
+        "Please enter a valid IANA timezone (for example, America/New_York or UTC).";
+      registerFeedback.classList.add("error");
+      return;
+    }
 
     registerSubmit.disabled = true;
     try {
@@ -267,9 +354,8 @@
         registerFeedback.textContent =
           data.message || "If your details are valid, a sign-in link has been sent.";
         registerFeedback.classList.add("success");
-        registerHouseholdInput.value = "";
-        registerMemberInput.value = "";
-        registerEmailInput.value = "";
+        registerForm.reset();
+        registerTimezoneInput.value = detectTimezone();
       }
     } catch {
       registerFeedback.textContent = "Network error. Please try again.";
@@ -617,6 +703,7 @@
   });
 
   document.addEventListener("DOMContentLoaded", () => {
+    populateTimezoneOptions();
     registerTimezoneInput.value = detectTimezone();
     loadSession();
   });
