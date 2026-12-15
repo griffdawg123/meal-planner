@@ -140,7 +140,7 @@ func (w *ConfirmationWorkflow) Confirm(ctx context.Context, householdID, memberI
 
 	usedRecipeIDs := make([]string, 0, len(dinners))
 	confirmedDinners := make([]ConfirmedDinner, 0, len(dinners))
-	recipeSources := make([]shoppinglist.RecipeSource, 0, len(dinners))
+	recipeInputs := make([]shoppinglist.RecipeInput, 0, len(dinners))
 
 	for _, dinner := range dinners {
 		prefs, err := w.households.NightPreferences(ctx, householdID, dinner.Night)
@@ -172,12 +172,10 @@ func (w *ConfirmationWorkflow) Confirm(ctx context.Context, householdID, memberI
 				Unit:     ing.Unit,
 			}
 		}
-		recipeSources = append(recipeSources, shoppinglist.RecipeSource{
-			Ref: shoppinglist.RecipeReference{
-				RecipeID:    resolved.ID,
-				Night:       dinner.Night,
-				DinnerTitle: dinner.Title,
-			},
+		recipeInputs = append(recipeInputs, shoppinglist.RecipeInput{
+			RecipeID:    resolved.ID,
+			Night:       dinner.Night,
+			DinnerTitle: dinner.Title,
 			Ingredients: ingredients,
 		})
 	}
@@ -192,7 +190,7 @@ func (w *ConfirmationWorkflow) Confirm(ctx context.Context, householdID, memberI
 	}
 
 	week := dinners[0].Night
-	list, err := shoppinglist.Build(householdID, week, recipeSources, stapleNames)
+	list, err := shoppinglist.Build(householdID, week, recipeInputs, shoppinglist.BuildOptions{Staples: stapleNames})
 	if err != nil {
 		return ConfirmedPlan{}, err
 	}
@@ -202,7 +200,7 @@ func (w *ConfirmationWorkflow) Confirm(ctx context.Context, householdID, memberI
 		ConfirmedBy:  memberID,
 		Week:         week,
 		Dinners:      confirmedDinners,
-		ShoppingList: list,
+		ShoppingList: *list,
 	}
 
 	w.mu.Lock()

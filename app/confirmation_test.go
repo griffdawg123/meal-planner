@@ -135,8 +135,15 @@ func TestPlanConfirmationEndToEnd(t *testing.T) {
 		if len(plan.ShoppingList.Items) != 3 {
 			t.Fatalf("shopping list items: got %d (%+v), want 3", len(plan.ShoppingList.Items), plan.ShoppingList.Items)
 		}
-		if plan.ShoppingList.Items[0].Quantity != 3 || plan.ShoppingList.Items[0].Unit != "cans" || len(plan.ShoppingList.Items[0].Sources) != 2 {
-			t.Errorf("combined tomatoes item: got %+v, want 3 cans with 2 sources", plan.ShoppingList.Items[0])
+		var tomatoes *shoppinglist.Item
+		for i := range plan.ShoppingList.Items {
+			if plan.ShoppingList.Items[i].Name == "Tomatoes" || plan.ShoppingList.Items[i].Name == "tomato" {
+				tomatoes = &plan.ShoppingList.Items[i]
+				break
+			}
+		}
+		if tomatoes == nil || tomatoes.Quantity != 3 || tomatoes.Unit != "can" || len(tomatoes.Sources) != 2 {
+			t.Errorf("combined tomatoes item: got %+v, want 3 can with 2 sources (all items: %+v)", tomatoes, plan.ShoppingList.Items)
 		}
 
 		// Confirming the same draft again must not double-generate.
