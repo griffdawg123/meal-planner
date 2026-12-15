@@ -731,10 +731,10 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		strings.TrimSpace(req.APIKeyRef) != ""
 
 	var cfg llm.ProviderConfig
+	var source llm.ProviderSource
 	if hasFormValues {
 		cfg = normalizeProviderInput(req)
 	} else {
-		var source llm.ProviderSource
 		var err error
 		cfg, source, err = s.providerConfigs.LookupForHousehold(r.Context(), principal.HouseholdID)
 		if err != nil {
@@ -759,6 +759,11 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &connErr) {
 			category = string(connErr.Category)
 			message = connErr.Error()
+			// Never expose the operator's deployment api_key_ref (env var name or file path)
+			// when secret resolution fails for a deployment-default provider.
+			if source == llm.ProviderSourceDeployment && connErr.Category == llm.ConnectionErrSecretUnavailable {
+				message = "The deployment's API key secret is unavailable."
+			}
 		}
 		writeJSON(w, http.StatusOK, providerTestResponse{
 			OK:        false,

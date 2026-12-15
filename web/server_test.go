@@ -1301,4 +1301,31 @@ func TestProviderTestEndpoint(t *testing.T) {
 			t.Fatalf("missing secret got status=%d parsed=%+v", rec.Code, got)
 		}
 	})
+
+	t.Run("deployment secret_unavailable does not leak api_key_ref", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		_, _ = env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+		cookie := env.signIn(t, "alice@example.com")
+
+		const secretRef = "file:/etc/secrets/operator-only-llm-key"
+		deployment := llm.ProviderConfig{
+			Provider: "openai",
+			BaseURL:  "https://api.openai.com/v1",
+			Model:    "gpt-4o-mini",
+			APIKey:   llm.SecretRef(secretRef),
+		}
+		srv := web.NewServer(web.Config{
+			Auth:            env.auth,
+			Households:      env.households,
+			ProviderConfigs: llm.NewProviderConfigs(env.db, &deployment),
+		})
+
+		rec, got := postTest(t, srv, cookie, `{}`)
+		if rec.Code != http.StatusOK || got.OK || got.Category != string(llm.ConnectionErrSecretUnavailable) {
+			t.Fatalf("deployment secret_unavailable got status=%d parsed=%+v", rec.Code, got)
+		}
+		if strings.Contains(rec.Body.String(), secretRef) || strings.Contains(rec.Body.String(), "operator-only-llm-key") {
+			t.Fatalf("deployment secret_unavailable leaked api_key_ref: %s", rec.Body.String())
+		}
+	})
 }
