@@ -126,6 +126,9 @@ func (r *HouseholdResponder) Respond(ctx context.Context, principal auth.Princip
 	case isViewPlanCommand(lower):
 		return r.handleViewPlan(ctx, principal)
 
+	case isCreatePlanCommand(lower):
+		return r.handleCreatePlan(ctx, principal, "")
+
 	case isConfirmPlanCommand(lower):
 		return r.handleConfirmPlan(ctx, principal)
 
@@ -170,12 +173,16 @@ func (r *HouseholdResponder) Respond(ctx context.Context, principal auth.Princip
 		if reply, handled := r.tryLLMFallback(ctx, principal, normalized); handled {
 			return reply, nil
 		}
-		return unknownRequestReply(), nil
+		return noProviderReply(), nil
 	}
 }
 
 func unknownRequestReply() string {
 	return "I didn't understand that request. " + helpText()
+}
+
+func noProviderReply() string {
+	return "I didn't understand that request. No model provider is configured yet — open **Model** settings to connect one for natural-language requests, or type `plan week` to generate a basic 7-night draft.\n" + helpText()
 }
 
 func normalizeCommand(message string) string {
@@ -224,7 +231,7 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 		Message: message,
 		Sender:  sender,
 		Members: members,
-		Today:   time.Now().UTC().Format(time.DateOnly),
+		Today:   r.currentTime().UTC().Format(time.DateOnly),
 	}
 
 	intent, err := provider.ClassifyIntent(ctx, req)
@@ -233,6 +240,13 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 	}
 
 	switch intent.Kind {
+	case llm.IntentCreatePlan:
+		if err := llm.ValidateIntent(req, intent); err != nil {
+			return unknownRequestReply(), true
+		}
+		reply, _ := r.handleCreatePlan(ctx, principal, intent.Request)
+		return reply, true
+
 	case llm.IntentConfirmPlan:
 		if err := llm.ValidateIntent(req, intent); err != nil {
 			return unknownRequestReply(), true
@@ -288,11 +302,90 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 func helpText() string {
 	return "You can try:\n" +
 		"- plan (view current draft plan)\n" +
+		"- plan week (generate a 7-night draft plan)\n" +
 		"- away YYYY-MM-DD (mark away nights)\n" +
 		"- replace YYYY-MM-DD with <Meal Title> (replace a dinner)\n" +
 		"- confirm plan (confirm the current draft)\n" +
 		"- recipes / recipe <name> (list or view stored recipes)\n" +
 		"- shopping list / add <item> / check <item> / clear shopping list (manage shopping list)"
+}
+
+func (r *HouseholdResponder) handleCreatePlan(ctx context.Context, principal auth.Principal, _ string) (string, error) {
+	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
+	}
+
+	start := r.currentTime().UTC()
+	nights := make([]string, 7)
+	for i := range nights {
+		nights[i] = start.AddDate(0, 0, i).Format(time.DateOnly)
+	}
+
+	candidates := r.planCandidates(ctx, principal.HouseholdID)
+	dinners, err := r.planner.CreateDraftPlan(ctx, principal.HouseholdID, nights, candidates, nil)
+	if err != nil {
+		return formatHouseholdError(err), nil
+	}
+
+	draft := make([]household.DraftDinner, len(dinners))
+	for i, d := range dinners {
+		draft[i] = household.DraftDinner{
+			Night:       nights[i],
+			Title:       d.Title,
+			Description: d.Description,
+		}
+	}
+	return FormatDraftPlan(draft), nil
+}
+
+func (r *HouseholdResponder) planCandidates(ctx context.Context, householdID string) []household.Meal {
+	seen := make(map[string]struct{})
+	var candidates []household.Meal
+
+	add := func(m household.Meal) {
+		key := strings.ToLower(strings.TrimSpace(m.Title))
+		if key == "" {
+			return
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, m)
+	}
+
+	if r.recipes != nil {
+		if stored, err := r.recipes.List(ctx, householdID); err == nil {
+			for _, rec := range stored {
+				add(household.Meal{
+					Title:       rec.Title,
+					Description: rec.Description,
+					Satisfies:   append([]string(nil), rec.Satisfies...),
+					Conflicts:   append([]string(nil), rec.Conflicts...),
+				})
+			}
+		}
+	}
+
+	for _, m := range defaultMealCatalog {
+		add(m)
+	}
+	return candidates
+}
+
+// defaultMealCatalog provides a balanced fallback set of weeknight dinners so households without
+// stored recipes or a configured LLM can still generate a 7-night draft plan out of the box.
+var defaultMealCatalog = []household.Meal{
+	{Title: "Roasted Chickpea & Veggie Bowls", Description: "Spiced chickpeas over rice with roasted vegetables", Satisfies: []string{"vegetarian", "vegan", "gluten-free", "dairy-free"}},
+	{Title: "Lemon Herb Baked Salmon", Description: "Oven-baked salmon with roasted potatoes and greens", Satisfies: []string{"pescatarian", "gluten-free", "dairy-free"}, Conflicts: []string{"fish"}},
+	{Title: "Black Bean & Corn Tacos", Description: "Warm corn tortillas with seasoned black beans and salsa", Satisfies: []string{"vegetarian", "vegan", "gluten-free", "dairy-free", "mexican"}},
+	{Title: "Garlic Ginger Tofu Stir-Fry", Description: "Crispy tofu and broccoli in a light ginger-tamari glaze", Satisfies: []string{"vegetarian", "vegan", "gluten-free", "dairy-free", "asian"}, Conflicts: []string{"soy"}},
+	{Title: "Mediterranean Lentil Soup", Description: "Hearty red lentil soup with lemon and herbs", Satisfies: []string{"vegetarian", "vegan", "gluten-free", "dairy-free", "mediterranean"}},
+	{Title: "Herb Roasted Chicken & Vegetables", Description: "Sheet-pan chicken thighs with carrots and sweet potato", Satisfies: []string{"gluten-free", "dairy-free"}},
+	{Title: "Tomato Basil Pasta", Description: "Simmered garlic tomato sauce tossed with pasta and fresh basil", Satisfies: []string{"vegetarian", "vegan", "dairy-free", "italian"}, Conflicts: []string{"gluten"}},
+	{Title: "Sweet Potato & Spinach Curry", Description: "Coconut curry with tender sweet potato and baby spinach", Satisfies: []string{"vegetarian", "vegan", "gluten-free", "dairy-free", "indian"}},
+	{Title: "Mushroom Risotto", Description: "Creamy arborio rice with sautéed mushrooms and herbs", Satisfies: []string{"vegetarian", "gluten-free", "italian"}, Conflicts: []string{"dairy"}},
+	{Title: "Quinoa Stuffed Bell Peppers", Description: "Roasted peppers filled with herbed quinoa, tomatoes, and beans", Satisfies: []string{"vegetarian", "vegan", "gluten-free", "dairy-free"}},
 }
 
 func (r *HouseholdResponder) handleViewPlan(ctx context.Context, principal auth.Principal) (string, error) {
@@ -928,6 +1021,17 @@ func isViewPlanCommand(lower string) bool {
 		"show current plan", "view current plan",
 		"show draft", "view draft", "show current draft", "view current draft",
 		"menu", "what's for dinner", "whats for dinner":
+		return true
+	}
+	return false
+}
+
+func isCreatePlanCommand(lower string) bool {
+	switch lower {
+	case "plan week", "plan the week", "plan this week", "plan my week", "plan dinners",
+		"generate plan", "generate a plan", "generate weekly plan", "generate draft", "generate draft plan",
+		"new plan", "new weekly plan", "new draft", "new draft plan",
+		"create plan", "create a plan", "create weekly plan", "create draft", "create draft plan":
 		return true
 	}
 	return false

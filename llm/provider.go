@@ -83,6 +83,9 @@ const (
 	// telegram.Commands.ReplaceDinner, which takes a household.Meal: a meal matching Request must
 	// be chosen first, and that step does not exist yet (#228).
 	IntentReplaceDinner IntentKind = "replace_dinner"
+	// IntentCreatePlan generates a new draft weekly dinner plan for the household, optionally
+	// guided by Intent.Request (such as "for 2 people, vegetarian on weekdays").
+	IntentCreatePlan IntentKind = "create_plan"
 	// IntentConfirmPlan confirms the household's draft plan.
 	IntentConfirmPlan IntentKind = "confirm_plan"
 	// IntentUnknown is a message that asks for none of the other changes.
@@ -183,7 +186,7 @@ func ValidateIntent(request IntentRequest, intent Intent) error {
 		if strings.TrimSpace(intent.Request) == "" {
 			return invalid("replace intent does not say what to replace the dinner with")
 		}
-	case IntentConfirmPlan, IntentUnknown:
+	case IntentCreatePlan, IntentConfirmPlan, IntentUnknown:
 	default:
 		return invalid("unknown intent kind %q", intent.Kind)
 	}

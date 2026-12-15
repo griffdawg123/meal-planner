@@ -815,3 +815,131 @@ func TestBareAddAndRecipeCommandsPromptSpecifically(t *testing.T) {
 		}
 	}
 }
+
+func TestDeterministicCreatePlanCommandsAndHardConstraints(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+	fixedNow := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+	f.responder.WithNow(func() time.Time { return fixedNow })
+
+	// Add a hard allergy constraint (peanuts) for the member.
+	if _, err := f.households.AddPreference(
+		ctx, f.hh.ID, f.creator.ID, sql.NullInt16{}, "peanuts",
+		household.Allergy, household.Hard,
+	); err != nil {
+		t.Fatalf("AddPreference: %v", err)
+	}
+
+	// Add a stored recipe that conflicts with peanuts (must be excluded) and one that is safe.
+	if _, err := f.recipes.Create(ctx, f.hh.ID, recipe.Recipe{
+		Title:        "Peanut Satay Noodles",
+		Description:  "Spicy peanut sauce noodles",
+		Portions:     2,
+		Ingredients:  []recipe.Ingredient{{Name: "peanuts", Quantity: 100, Unit: "g"}},
+		Instructions: []string{"Cook and toss."},
+		Conflicts:    []string{"peanuts"},
+		Source:       recipe.Source{Type: recipe.Manual},
+	}); err != nil {
+		t.Fatalf("Create peanut recipe: %v", err)
+	}
+	if _, err := f.recipes.Create(ctx, f.hh.ID, recipe.Recipe{
+		Title:        "Household Lemon Chicken",
+		Description:  "Stored household favorite",
+		Portions:     2,
+		Ingredients:  []recipe.Ingredient{{Name: "chicken", Quantity: 400, Unit: "g"}},
+		Instructions: []string{"Roast with lemon."},
+		Satisfies:    []string{"gluten-free"},
+		Source:       recipe.Source{Type: recipe.Manual},
+	}); err != nil {
+		t.Fatalf("Create safe recipe: %v", err)
+	}
+
+	for _, cmd := range []string{"plan week", "generate plan", "new plan", "create plan"} {
+		reply, err := f.responder.Respond(ctx, f.principal, cmd)
+		if err != nil {
+			t.Fatalf("Respond(%q) error: %v", cmd, err)
+		}
+		if !strings.Contains(reply, "Current draft plan:") {
+			t.Fatalf("Respond(%q) = %q, want formatted draft plan", cmd, reply)
+		}
+		if !strings.Contains(reply, "2026-04-20") || !strings.Contains(reply, "2026-04-26") {
+			t.Fatalf("Respond(%q) = %q, want 7-night range 2026-04-20..2026-04-26", cmd, reply)
+		}
+		if strings.Contains(reply, "Peanut Satay Noodles") {
+			t.Fatalf("Respond(%q) included peanut-conflicting meal: %q", cmd, reply)
+		}
+
+		dinners, err := f.households.DraftDinners(ctx, f.hh.ID)
+		if err != nil {
+			t.Fatalf("DraftDinners after %q: %v", cmd, err)
+		}
+		if len(dinners) != 7 {
+			t.Fatalf("DraftDinners after %q = %d, want 7", cmd, len(dinners))
+		}
+	}
+
+	// Non-member is denied by AuthorizeMember.
+	outsider := auth.Principal{HouseholdID: f.hh.ID, MemberID: "non-member-id"}
+	reply, err := f.responder.Respond(ctx, outsider, "plan week")
+	if err != nil {
+		t.Fatalf("outsider plan week error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "couldn't find that person in your household") {
+		t.Fatalf("outsider plan week reply = %q, want member-not-found denial", reply)
+	}
+}
+
+func TestLLMFallbackCreatePlanIntent(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+	fixedNow := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+	f.responder.WithNow(func() time.Time { return fixedNow })
+
+	var capturedReq llm.IntentRequest
+	f.responder.WithProvider(&fakeLLMProvider{
+		classify: func(_ context.Context, req llm.IntentRequest) (llm.Intent, error) {
+			capturedReq = req
+			return llm.Intent{
+				Kind:    llm.IntentCreatePlan,
+				Request: "for 2 people, vegetarian on weekdays",
+			}, nil
+		},
+	})
+
+	reply, err := f.responder.Respond(ctx, f.principal, "plan dinners for this week for 2 people, vegetarian on weekdays")
+	if err != nil {
+		t.Fatalf("Respond error: %v", err)
+	}
+	if capturedReq.Today != "2026-04-20" {
+		t.Fatalf("captured Today = %q, want 2026-04-20", capturedReq.Today)
+	}
+	if !strings.Contains(reply, "Current draft plan:") {
+		t.Fatalf("LLM create_plan reply = %q, want formatted draft plan", reply)
+	}
+	dinners, err := f.households.DraftDinners(ctx, f.hh.ID)
+	if err != nil {
+		t.Fatalf("DraftDinners: %v", err)
+	}
+	if len(dinners) != 7 {
+		t.Fatalf("DraftDinners count = %d, want 7", len(dinners))
+	}
+}
+
+func TestNoProviderNaturalLanguageOnboardingMessage(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+	// No provider configured (both nil resolver and ErrProviderNotConfigured).
+	configs := llm.NewProviderConfigs(f.db, nil)
+	f.responder.WithProviderConfigs(configs)
+
+	reply, err := f.responder.Respond(ctx, f.principal, "plan dinners for this week for 2 people")
+	if err != nil {
+		t.Fatalf("Respond error: %v", err)
+	}
+	if !strings.Contains(reply, "Model") {
+		t.Fatalf("no-provider reply = %q, want guidance pointing to Model settings", reply)
+	}
+	if !strings.Contains(reply, "plan week") {
+		t.Fatalf("no-provider reply = %q, want guidance mentioning plan week", reply)
+	}
+}
