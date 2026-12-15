@@ -436,3 +436,157 @@ func TestLLMFallbackErrorsInvalidAndUnconfigured(t *testing.T) {
 		t.Fatalf("unconfigured unknown reply = %q, %v", reply, err)
 	}
 }
+
+func TestClearShoppingListCommands(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+
+	// Clearing a never-created list is idempotent.
+	reply, err := f.responder.Respond(ctx, f.principal, "clear shopping list")
+	if err != nil {
+		t.Fatalf("Respond(clear empty) error: %v", err)
+	}
+	if reply != "Your shopping list is already empty." {
+		t.Fatalf("Respond(clear empty) = %q, want already empty reply", reply)
+	}
+
+	// Natural phrasing variants all clear a populated list.
+	phrases := []string{
+		"clear shopping list",
+		"Clear the shopping list!",
+		"CLEAR MY SHOPPING LIST?",
+		"shopping list clear",
+		"empty shopping list",
+		"empty the shopping list",
+		"empty my shopping list",
+		"clear list",
+		"clear the list",
+		"clear my list",
+		"empty list",
+		"empty the list",
+		"empty my list",
+		"clear groceries",
+		"empty groceries",
+	}
+	for _, phrase := range phrases {
+		if _, err := f.responder.Respond(ctx, f.principal, "add eggs"); err != nil {
+			t.Fatalf("add eggs before %q: %v", phrase, err)
+		}
+		reply, err := f.responder.Respond(ctx, f.principal, phrase)
+		if err != nil {
+			t.Fatalf("Respond(%q) error: %v", phrase, err)
+		}
+		if reply != "Cleared your shopping list." {
+			t.Fatalf("Respond(%q) = %q, want %q", phrase, reply, "Cleared your shopping list.")
+		}
+		view, err := f.responder.Respond(ctx, f.principal, "shopping list")
+		if err != nil || view != "Your shopping list is empty." {
+			t.Fatalf("after %q, view = %q (%v), want empty list", phrase, view, err)
+		}
+	}
+
+	// Clearing an already-cleared list returns the idempotent reply.
+	reply, err = f.responder.Respond(ctx, f.principal, "clear shopping list")
+	if err != nil || reply != "Your shopping list is already empty." {
+		t.Fatalf("second clear = %q (%v), want already empty reply", reply, err)
+	}
+
+	// Help text advertises clearing.
+	help, err := f.responder.Respond(ctx, f.principal, "help")
+	if err != nil || !strings.Contains(help, "clear shopping list") {
+		t.Fatalf("help = %q (%v), want mention of clear shopping list", help, err)
+	}
+}
+
+func TestClearCheckedShoppingListCommands(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+
+	// Missing list -> no checked items.
+	reply, err := f.responder.Respond(ctx, f.principal, "clear checked")
+	if err != nil || reply != "There are no checked items on your shopping list." {
+		t.Fatalf("clear checked on missing list = %q (%v)", reply, err)
+	}
+
+	// Unchecked items only -> no checked items, list unchanged.
+	_, _ = f.responder.Respond(ctx, f.principal, "add eggs")
+	_, _ = f.responder.Respond(ctx, f.principal, "add milk")
+	reply, err = f.responder.Respond(ctx, f.principal, "clear checked")
+	if err != nil || reply != "There are no checked items on your shopping list." {
+		t.Fatalf("clear checked with none checked = %q (%v)", reply, err)
+	}
+
+	// Check off one item and test all phrasing variants.
+	phrases := []string{
+		"clear checked",
+		"Clear checked items!",
+		"clear bought",
+		"clear completed",
+		"remove checked",
+		"remove checked items",
+		"shopping list clear checked",
+	}
+	for _, phrase := range phrases {
+		_, _ = f.responder.Respond(ctx, f.principal, "add butter")
+		_, _ = f.responder.Respond(ctx, f.principal, "check butter")
+		reply, err := f.responder.Respond(ctx, f.principal, phrase)
+		if err != nil {
+			t.Fatalf("Respond(%q) error: %v", phrase, err)
+		}
+		if reply != "Cleared checked items from your shopping list." {
+			t.Fatalf("Respond(%q) = %q, want cleared checked reply", phrase, reply)
+		}
+		view, err := f.responder.Respond(ctx, f.principal, "shopping list")
+		if err != nil {
+			t.Fatalf("view after %q: %v", phrase, err)
+		}
+		if strings.Contains(view, "butter") {
+			t.Fatalf("after %q, checked item butter still present: %q", phrase, view)
+		}
+		if !strings.Contains(view, "eggs") || !strings.Contains(view, "milk") {
+			t.Fatalf("after %q, unchecked items missing: %q", phrase, view)
+		}
+	}
+}
+
+func TestClearShoppingListIsolationAndAuthorization(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+
+	otherHH, err := f.households.CreateHousehold(ctx, "Other", "UTC", "Sam")
+	if err != nil {
+		t.Fatalf("create other household: %v", err)
+	}
+	otherMembers, err := f.households.ListMembers(ctx, otherHH.ID)
+	if err != nil || len(otherMembers) == 0 {
+		t.Fatalf("list other members: %v", err)
+	}
+	otherPrincipal := auth.Principal{HouseholdID: otherHH.ID, MemberID: otherMembers[0].ID}
+
+	_, _ = f.responder.Respond(ctx, f.principal, "add eggs")
+	_, _ = f.responder.Respond(ctx, f.principal, "check eggs")
+	_, _ = f.responder.Respond(ctx, otherPrincipal, "add rice")
+
+	// Unauthorized member from another household cannot clear f.hh's list.
+	unauth := auth.Principal{HouseholdID: f.hh.ID, MemberID: otherMembers[0].ID}
+	for _, cmd := range []string{"clear shopping list", "clear checked"} {
+		reply, err := f.responder.Respond(ctx, unauth, cmd)
+		if err != nil {
+			t.Fatalf("unauth %q error: %v", cmd, err)
+		}
+		if !strings.Contains(strings.ToLower(reply), "permission") {
+			t.Fatalf("unauth %q reply = %q, want permission denied", cmd, reply)
+		}
+	}
+	if view, _ := f.responder.Respond(ctx, f.principal, "shopping list"); !strings.Contains(view, "eggs") {
+		t.Fatalf("unauthorized clear modified household A list: %q", view)
+	}
+
+	// Clearing household A does not affect household B.
+	if reply, err := f.responder.Respond(ctx, f.principal, "clear shopping list"); err != nil || reply != "Cleared your shopping list." {
+		t.Fatalf("authorized clear = %q (%v)", reply, err)
+	}
+	if view, _ := f.responder.Respond(ctx, otherPrincipal, "shopping list"); !strings.Contains(view, "rice") {
+		t.Fatalf("clearing household A affected household B: %q", view)
+	}
+}

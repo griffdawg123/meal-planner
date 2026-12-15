@@ -123,6 +123,12 @@ func (r *HouseholdResponder) Respond(ctx context.Context, principal auth.Princip
 	case isViewShoppingListCommand(lower):
 		return r.handleViewShoppingList(principal), nil
 
+	case isClearCheckedShoppingListCommand(lower):
+		return r.handleClearCheckedShoppingList(ctx, principal)
+
+	case isClearShoppingListCommand(lower):
+		return r.handleClearShoppingList(ctx, principal)
+
 	case isCheckOffItemCommand(lower):
 		return r.handleCheckOffItem(principal, normalized), nil
 
@@ -241,7 +247,7 @@ func helpText() string {
 		"- replace YYYY-MM-DD with <Meal Title> (replace a dinner)\n" +
 		"- confirm plan (confirm the current draft)\n" +
 		"- recipes / recipe <name> (list or view stored recipes)\n" +
-		"- shopping list / add <item> / check <item> (manage shopping list)"
+		"- shopping list / add <item> / check <item> / clear shopping list (manage shopping list)"
 }
 
 func (r *HouseholdResponder) handleViewPlan(ctx context.Context, principal auth.Principal) (string, error) {
@@ -558,6 +564,42 @@ func (r *HouseholdResponder) handleCheckOffItem(principal auth.Principal, messag
 	return fmt.Sprintf("I couldn't find %q on your shopping list.", name)
 }
 
+func (r *HouseholdResponder) handleClearShoppingList(ctx context.Context, principal auth.Principal) (string, error) {
+	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	list := r.lists[principal.HouseholdID]
+	if list == nil || len(list.Items) == 0 {
+		return "Your shopping list is already empty.", nil
+	}
+	*list = list.Clear()
+	return "Cleared your shopping list.", nil
+}
+
+func (r *HouseholdResponder) handleClearCheckedShoppingList(ctx context.Context, principal auth.Principal) (string, error) {
+	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	list := r.lists[principal.HouseholdID]
+	if list == nil || len(list.Items) == 0 {
+		return "There are no checked items on your shopping list.", nil
+	}
+	cleared := list.ClearChecked()
+	if len(cleared.Items) == len(list.Items) {
+		return "There are no checked items on your shopping list.", nil
+	}
+	*list = cleared
+	return "Cleared checked items from your shopping list.", nil
+}
+
 var shoppingListAddSuffixes = []string{
 	" to the shopping list",
 	" to my shopping list",
@@ -648,6 +690,29 @@ func isViewShoppingListCommand(lower string) bool {
 		"what's on shopping list", "what's on the shopping list", "what's on my shopping list",
 		"whats on shopping list", "whats on the shopping list", "whats on my shopping list",
 		"groceries", "list":
+		return true
+	}
+	return false
+}
+
+func isClearShoppingListCommand(lower string) bool {
+	switch lower {
+	case "clear shopping list", "clear the shopping list", "clear my shopping list",
+		"shopping list clear",
+		"empty shopping list", "empty the shopping list", "empty my shopping list",
+		"clear list", "clear the list", "clear my list",
+		"empty list", "empty the list", "empty my list",
+		"clear groceries", "empty groceries":
+		return true
+	}
+	return false
+}
+
+func isClearCheckedShoppingListCommand(lower string) bool {
+	switch lower {
+	case "clear checked", "clear checked items", "clear bought", "clear completed",
+		"remove checked", "remove checked items",
+		"shopping list clear checked":
 		return true
 	}
 	return false
