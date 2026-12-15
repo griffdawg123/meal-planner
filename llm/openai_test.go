@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -559,4 +560,157 @@ func (r rewriteHost) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	req.URL.Scheme, req.URL.Host, req.Host = u.Scheme, u.Host, u.Host
 	return r.next.RoundTrip(req)
+}
+
+// writeSSE writes each chunk as a Server-Sent Events data line and flushes it, as an
+// OpenAI-compatible server does with stream: true.
+func writeSSE(w http.ResponseWriter, chunks ...string) {
+	for _, chunk := range chunks {
+		_, _ = io.WriteString(w, "data: "+chunk+"\n\n")
+	}
+	w.(http.Flusher).Flush()
+}
+
+func TestOpenAICompatibleProvider_StreamsReplies(t *testing.T) {
+	alice := household.Member{ID: "m-alice", Name: "Alice"}
+	intentReq := llm.IntentRequest{Message: "I'm away Friday", Sender: alice, Members: []household.Member{alice}, Today: "2026-12-15"}
+
+	newStreamServer := func(t *testing.T, gotStream *json.RawMessage, chunks ...string) *httptest.Server {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]json.RawMessage
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if gotStream != nil {
+				*gotStream = body["stream"]
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, ": keep-alive comment\n\n")
+			writeSSE(w, chunks...)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	newProvider := func(t *testing.T, server *httptest.Server) *llm.OpenAICompatibleProvider {
+		t.Helper()
+		provider, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: "custom", BaseURL: server.URL + "/v1", Model: "chat"}, server.Client())
+		if err != nil {
+			t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+		}
+		return provider
+	}
+
+	t.Run("joins content deltas, skips reasoning, and reports progress", func(t *testing.T) {
+		var gotStream json.RawMessage
+		server := newStreamServer(t, &gotStream,
+			`{"choices":[{"delta":{"role":"assistant"}}]}`,
+			`{"choices":[{"delta":{"reasoning_content":"Friday is the 18th."}}]}`,
+			`{"choices":[{"delta":{"content":"{\"kind\":\"mark_away\","}}]}`,
+			`{"choices":[{"delta":{"content":"\"member_id\":\"m-alice\","}}]}`,
+			`{"choices":[{"delta":{"content":"\"nights\":[\"2026-12-18\"]}"},"finish_reason":"stop"}]}`,
+			`{"choices":[],"usage":{"completion_tokens":4}}`,
+			`[DONE]`,
+		)
+		var progress []int
+		ctx := llm.WithProgress(context.Background(), func(tokens int) { progress = append(progress, tokens) })
+
+		intent, err := newProvider(t, server).ClassifyIntent(ctx, intentReq)
+		if err != nil {
+			t.Fatalf("ClassifyIntent: %v", err)
+		}
+		if string(gotStream) != "true" {
+			t.Errorf("request stream = %s, want true", gotStream)
+		}
+		if intent.Kind != llm.IntentMarkAway || intent.MemberID != "m-alice" || len(intent.Nights) != 1 || intent.Nights[0] != "2026-12-18" {
+			t.Errorf("intent = %+v, want mark_away for m-alice on 2026-12-18", intent)
+		}
+		// The reasoning chunk counts as progress, though it is not part of the answer.
+		if want := []int{1, 2, 3, 4}; !slices.Equal(progress, want) {
+			t.Errorf("progress = %v, want %v", progress, want)
+		}
+	})
+
+	t.Run("finish_reason length reports a truncated reply", func(t *testing.T) {
+		server := newStreamServer(t, nil,
+			`{"choices":[{"delta":{"content":"<think>Okay, the user"}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"length"}]}`,
+			`[DONE]`,
+		)
+		_, err := newProvider(t, server).ClassifyIntent(context.Background(), intentReq)
+		if !errors.Is(err, llm.ErrResponseTruncated) {
+			t.Fatalf("ClassifyIntent error = %v, want ErrResponseTruncated", err)
+		}
+	})
+
+	t.Run("an error event fails the call with the provider's message", func(t *testing.T) {
+		server := newStreamServer(t, nil,
+			`{"choices":[{"delta":{"content":"{"}}]}`,
+			`{"error":{"message":"model crashed mid-reply"}}`,
+		)
+		_, err := newProvider(t, server).ClassifyIntent(context.Background(), intentReq)
+		if err == nil || !strings.Contains(err.Error(), "model crashed mid-reply") {
+			t.Fatalf("ClassifyIntent error = %v, want the provider's error message", err)
+		}
+		if errors.Is(err, llm.ErrInvalidResponse) {
+			t.Fatalf("adapter must not return ErrInvalidResponse directly: %v", err)
+		}
+	})
+}
+
+func TestOpenAICompatibleProvider_StreamTimeoutAppliesBetweenChunks(t *testing.T) {
+	intentReq := llm.IntentRequest{Message: "hi", Today: "2026-12-15"}
+
+	t.Run("a steady stream longer than the timeout succeeds", func(t *testing.T) {
+		pieces := []string{`{`, `\"kind\"`, `:`, `\"unk`, `nown\"`, `}`}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, piece := range pieces {
+				writeSSE(w, `{"choices":[{"delta":{"content":"`+piece+`"}}]}`)
+				time.Sleep(300 * time.Millisecond)
+			}
+			writeSSE(w, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, `[DONE]`)
+		}))
+		defer server.Close()
+
+		// Six chunks 300ms apart take 1.8s in all, longer than the 1s timeout, but no gap reaches it.
+		provider, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: "custom", BaseURL: server.URL + "/v1", Model: "chat", TimeoutSeconds: 1}, nil)
+		if err != nil {
+			t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+		}
+		start := time.Now()
+		intent, err := provider.ClassifyIntent(context.Background(), intentReq)
+		if err != nil {
+			t.Fatalf("ClassifyIntent after %v: %v", time.Since(start), err)
+		}
+		if elapsed := time.Since(start); elapsed < time.Second {
+			t.Fatalf("stream finished in %v; the test needs it to outlast the 1s timeout", elapsed)
+		}
+		if intent.Kind != llm.IntentUnknown {
+			t.Errorf("intent kind = %q, want unknown", intent.Kind)
+		}
+	})
+
+	t.Run("a stream that stalls times out", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"choices":[{"delta":{"content":"{\"kind\":"}}]}`)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}))
+		defer server.Close()
+
+		provider, err := llm.NewOpenAICompatibleProvider(llm.ProviderConfig{Provider: "custom", BaseURL: server.URL + "/v1", Model: "chat", TimeoutSeconds: 1}, nil)
+		if err != nil {
+			t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+		}
+		start := time.Now()
+		_, err = provider.ClassifyIntent(context.Background(), intentReq)
+		if elapsed := time.Since(start); elapsed > 4*time.Second {
+			t.Fatalf("ClassifyIntent took %v, want the 1s idle timeout", elapsed)
+		}
+		if connErr := llm.ClassifyError(err); connErr == nil || connErr.Category != llm.ConnectionErrTimeout {
+			t.Fatalf("ClassifyIntent error = %v, want category timeout", err)
+		}
+	})
 }

@@ -234,3 +234,21 @@ func hasMember(members []household.Member, id string) bool {
 func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalidResponse, fmt.Sprintf(format, args...))
 }
+
+type progressKey struct{}
+
+// WithProgress returns a copy of ctx whose model calls report a streamed reply's progress to
+// report, such as to show a waiting user that a slow model is still working. report receives the
+// number of streamed chunks received so far, about one token each, counting reasoning a model
+// emits before its answer. Adapters call it on the goroutine that made the call.
+func WithProgress(ctx context.Context, report func(tokens int)) context.Context {
+	return context.WithValue(ctx, progressKey{}, report)
+}
+
+// ReportProgress passes tokens to the report function ctx carries from WithProgress, if any.
+// Provider adapters call it as a streamed reply arrives.
+func ReportProgress(ctx context.Context, tokens int) {
+	if report, ok := ctx.Value(progressKey{}).(func(int)); ok && report != nil {
+		report(tokens)
+	}
+}

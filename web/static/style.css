@@ -520,3 +520,25 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+.message.pending {
+  color: var(--text-muted);
+  font-style: italic;
+  animation: pending-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes pending-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message.pending {
+    animation: none;
+  }
+}

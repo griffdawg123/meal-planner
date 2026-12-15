@@ -54,8 +54,9 @@ type ProviderConfig struct {
 	Model string
 	// APIKey says where the API key is kept.
 	APIKey SecretRef
-	// TimeoutSeconds bounds each model call, from sending the request to reading the whole reply.
-	// Zero means DefaultProviderTimeout. Local models on modest hardware may need longer, such as
+	// TimeoutSeconds bounds how long a model call waits for the provider to send anything: the
+	// first bytes of the reply, or the next part of a reply it is streaming. Zero means
+	// DefaultProviderTimeout. Local models on modest hardware may need longer, such as
 	// 180.
 	TimeoutSeconds int
 }
