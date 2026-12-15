@@ -3,16 +3,17 @@ package web
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -78,6 +79,8 @@ type Config struct {
 	Auth *auth.Service
 	// Households provides household registration and member management.
 	Households *household.Service
+	// Database stores each household's web chat history. When nil, the chat endpoints return 503.
+	Database *sql.DB
 	// ProviderConfigs stores per-household model provider settings and the optional deployment default.
 	ProviderConfigs *llm.ProviderConfigs
 	// ProviderHTTPClient overrides the HTTP client used by POST /api/provider/test. When nil,
@@ -98,6 +101,7 @@ type Config struct {
 type Server struct {
 	auth               *auth.Service
 	households         *household.Service
+	database           *sql.DB
 	providerConfigs    *llm.ProviderConfigs
 	providerHTTPClient *http.Client
 	magicLinkSender    MagicLinkSender
@@ -105,9 +109,6 @@ type Server struct {
 	baseURL            string
 	secureCookies      bool
 	mux                *http.ServeMux
-
-	mu       sync.RWMutex
-	messages map[string][]Message
 }
 
 // NewServer creates a Server configured with cfg.
@@ -122,6 +123,7 @@ func NewServer(cfg Config) *Server {
 	s := &Server{
 		auth:               cfg.Auth,
 		households:         cfg.Households,
+		database:           cfg.Database,
 		providerConfigs:    cfg.ProviderConfigs,
 		providerHTTPClient: cfg.ProviderHTTPClient,
 		magicLinkSender:    cfg.MagicLinkSender,
@@ -129,7 +131,6 @@ func NewServer(cfg Config) *Server {
 		baseURL:            strings.TrimRight(cfg.BaseURL, "/"),
 		secureCookies:      cfg.SecureCookies,
 		mux:                http.NewServeMux(),
-		messages:           make(map[string][]Message),
 	}
 	s.routes()
 	return s
@@ -140,19 +141,72 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// errNoChatStore is returned when the Server has no Database to store chat history in.
+var errNoChatStore = errors.New("web: chat history storage is not configured")
+
 // PostAssistantMessage appends an assistant message to householdID's web chat thread, such as a
 // newly generated weekly draft plan.
-func (s *Server) PostAssistantMessage(householdID, content string) {
-	msg := Message{
+func (s *Server) PostAssistantMessage(ctx context.Context, householdID, content string) error {
+	return s.storeMessages(ctx, Message{
 		ID:          uuid.NewString(),
 		HouseholdID: householdID,
 		Role:        "assistant",
 		Content:     content,
 		CreatedAt:   time.Now().UTC(),
+	})
+}
+
+// storeMessages appends msgs to their households' chat threads in one transaction, so a user
+// message is never stored without its reply.
+func (s *Server) storeMessages(ctx context.Context, msgs ...Message) error {
+	if s.database == nil {
+		return errNoChatStore
 	}
-	s.mu.Lock()
-	s.messages[householdID] = append(s.messages[householdID], msg)
-	s.mu.Unlock()
+	tx, err := s.database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, m := range msgs {
+		var memberID any
+		if m.MemberID != "" {
+			memberID = m.MemberID
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO web_chat_message (id, household_id, member_id, role, content, created_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, m.ID, m.HouseholdID, memberID, m.Role, m.Content, m.CreatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// listMessages returns householdID's chat thread in the order it was written.
+func (s *Server) listMessages(ctx context.Context, householdID string) ([]Message, error) {
+	rows, err := s.database.QueryContext(ctx, `
+		SELECT id, household_id, coalesce(member_id, ''), role, content, created_at
+		FROM web_chat_message WHERE household_id = ? ORDER BY rowid
+	`, householdID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []Message{}
+	for rows.Next() {
+		var (
+			m         Message
+			createdAt string
+		)
+		if err := rows.Scan(&m.ID, &m.HouseholdID, &m.MemberID, &m.Role, &m.Content, &createdAt); err != nil {
+			return nil, err
+		}
+		if m.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt); err != nil {
+			return nil, fmt.Errorf("parse message %s created_at: %w", m.ID, err)
+		}
+		result = append(result, m)
+	}
+	return result, rows.Err()
 }
 
 func (s *Server) routes() {
@@ -382,11 +436,16 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.RLock()
-	stored := s.messages[principal.HouseholdID]
-	result := make([]Message, len(stored))
-	copy(result, stored)
-	s.mu.RUnlock()
+	if s.database == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "chat history is unavailable")
+		return
+	}
+	result, err := s.listMessages(r.Context(), principal.HouseholdID)
+	if err != nil {
+		log.Printf("web: list messages: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "could not load chat history")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messages": result,
@@ -396,6 +455,11 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.authenticate(w, r)
 	if !ok {
+		return
+	}
+
+	if s.database == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "chat is unavailable")
 		return
 	}
 
@@ -437,9 +501,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:   time.Now().UTC(),
 	}
 
-	s.mu.Lock()
-	s.messages[principal.HouseholdID] = append(s.messages[principal.HouseholdID], userMsg, assistantMsg)
-	s.mu.Unlock()
+	if err := s.storeMessages(r.Context(), userMsg, assistantMsg); err != nil {
+		log.Printf("web: store chat messages: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "could not save chat message")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"message": userMsg,

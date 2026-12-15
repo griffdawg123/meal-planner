@@ -57,19 +57,19 @@ func newUATEnv(t *testing.T) *uatEnv {
 		planner:    planner,
 		sentLinks:  make(map[string]string),
 	}
-	responder := web.NewHouseholdResponder(households, planner, recipes)
+	responder := web.NewHouseholdResponder(database, households, planner, recipes)
 	env.server = web.NewServer(web.Config{
 		Auth:       authentication,
 		Households: households,
+		Database:   database,
 		MagicLinkSender: web.MagicLinkSenderFunc(func(_ context.Context, email, verifyURL string) error {
 			env.sentLinks[email] = verifyURL
 			return nil
 		}),
 		Responder: responder,
 	})
-	events.Subscribe(func(_ context.Context, event household.DraftPlanCreated) error {
-		env.server.PostAssistantMessage(event.HouseholdID, web.FormatDraftPlan(event.Dinners))
-		return nil
+	events.Subscribe(func(ctx context.Context, event household.DraftPlanCreated) error {
+		return env.server.PostAssistantMessage(ctx, event.HouseholdID, web.FormatDraftPlan(event.Dinners))
 	})
 	return env
 }

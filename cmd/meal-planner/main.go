@@ -135,18 +135,18 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.S
 	events := &household.DraftPlanEvents{}
 	planner := household.NewPlanner(households, events)
 
-	responder := web.NewHouseholdResponder(households, planner, recipes).
+	responder := web.NewHouseholdResponder(database, households, planner, recipes).
 		WithProviderConfigs(providerConfigs)
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
+		Database:        database,
 		ProviderConfigs: providerConfigs,
 		MagicLinkSender: magicLinkSender,
 		Responder:       responder,
 	})
-	events.Subscribe(func(_ context.Context, event household.DraftPlanCreated) error {
-		server.PostAssistantMessage(event.HouseholdID, web.FormatDraftPlan(event.Dinners))
-		return nil
+	events.Subscribe(func(ctx context.Context, event household.DraftPlanCreated) error {
+		return server.PostAssistantMessage(ctx, event.HouseholdID, web.FormatDraftPlan(event.Dinners))
 	})
 	return server, nil
 }
@@ -213,10 +213,13 @@ func openDatabase(ctx context.Context, databasePath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("resolve database path: %w", err)
 	}
 
+	// Requests write from several pooled connections at once. The busy timeout makes a writer
+	// wait for the lock instead of failing with SQLITE_BUSY, and immediate transactions take the
+	// write lock at BEGIN, so a read-then-write transaction cannot deadlock on upgrading its lock.
 	dsn := (&url.URL{
 		Scheme:   "file",
 		Path:     absolutePath,
-		RawQuery: "_foreign_keys=on",
+		RawQuery: "_foreign_keys=on&_busy_timeout=5000&_txlock=immediate",
 	}).String()
 	database, err := sql.Open("sqlite", dsn)
 	if err != nil {

@@ -86,7 +86,7 @@ func newResponderFixture(t *testing.T) *responderFixture {
 		households: households,
 		planner:    planner,
 		recipes:    recipes,
-		responder:  web.NewHouseholdResponder(households, planner, recipes),
+		responder:  web.NewHouseholdResponder(database, households, planner, recipes),
 		hh:         hh,
 		creator:    creator,
 		principal: auth.Principal{
