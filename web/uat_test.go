@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
@@ -217,13 +218,14 @@ func TestEndToEndWebChatUAT(t *testing.T) {
 	}
 
 	// Story #82: Mark away nights.
-	awayReply := env.sendChat(t, cookie, "away 2026-04-21")
-	if !strings.Contains(awayReply, "2026-04-21") {
-		t.Errorf("away reply = %q, want confirmation for 2026-04-21", awayReply)
+	futureNight := time.Now().UTC().AddDate(0, 0, 7).Format(time.DateOnly)
+	awayReply := env.sendChat(t, cookie, "away "+futureNight)
+	if !strings.Contains(awayReply, futureNight) {
+		t.Errorf("away reply = %q, want confirmation for %s", awayReply, futureNight)
 	}
-	awayNights, err := env.households.ListAwayNights(ctx, hhID, "2026-04-20", "2026-04-22")
-	if err != nil || len(awayNights) != 1 || awayNights[0].Night != "2026-04-21" {
-		t.Fatalf("expected away night 2026-04-21 persisted, got %+v (err=%v)", awayNights, err)
+	awayNights, err := env.households.ListAwayNights(ctx, hhID, futureNight, futureNight)
+	if err != nil || len(awayNights) != 1 || awayNights[0].Night != futureNight {
+		t.Fatalf("expected away night %s persisted, got %+v (err=%v)", futureNight, awayNights, err)
 	}
 
 	// Story #82: Replacement violating hard constraint is rejected deterministically.

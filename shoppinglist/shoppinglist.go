@@ -137,6 +137,18 @@ func (l List) Clear() List {
 	return cleared
 }
 
+// CheckResult describes the outcome of checking off an item on a List.
+type CheckResult int
+
+const (
+	// CheckNotFound means no item on the list matched the requested name.
+	CheckNotFound CheckResult = iota
+	// CheckChecked means an unchecked matching item was marked as checked.
+	CheckChecked
+	// CheckAlreadyChecked means matching item(s) exist on the list, but all are already checked.
+	CheckAlreadyChecked
+)
+
 // ClearChecked returns a copy of l keeping only unchecked items in their original order,
 // preserving ID, HouseholdID, Week, and Status. l is not modified.
 func (l List) ClearChecked() List {
@@ -149,6 +161,68 @@ func (l List) ClearChecked() List {
 	}
 	cleared.Items = kept
 	return cleared
+}
+
+// AddItem returns a copy of l with item added or merged into an existing matching item (matching
+// by case-insensitive trimmed Name and Unit). If an unchecked matching item exists, its Quantity
+// is increased by item.Quantity and merged is true. Otherwise, if a checked matching item exists,
+// it is unchecked with Quantity set to item.Quantity and merged is true. Otherwise, item is
+// appended and merged is false. l is not modified.
+func (l List) AddItem(item Item) (updated List, result Item, merged bool) {
+	updated = l
+	updated.Items = append([]Item(nil), l.Items...)
+
+	targetName := normalizeName(item.Name)
+	targetUnit := normalizeName(item.Unit)
+
+	for i := range updated.Items {
+		if !updated.Items[i].Checked &&
+			normalizeName(updated.Items[i].Name) == targetName &&
+			normalizeName(updated.Items[i].Unit) == targetUnit {
+			updated.Items[i].Quantity += item.Quantity
+			return updated, updated.Items[i], true
+		}
+	}
+	for i := range updated.Items {
+		if updated.Items[i].Checked &&
+			normalizeName(updated.Items[i].Name) == targetName &&
+			normalizeName(updated.Items[i].Unit) == targetUnit {
+			updated.Items[i].Checked = false
+			updated.Items[i].Quantity = item.Quantity
+			return updated, updated.Items[i], true
+		}
+	}
+
+	updated.Items = append(updated.Items, item)
+	return updated, item, false
+}
+
+// CheckOff returns a copy of l with the first unchecked item matching name (case-insensitive,
+// trimmed) marked as Checked. If all matching items are already checked, it returns
+// CheckAlreadyChecked with the first matching item and leaves l unchanged. If no item matches, it
+// returns CheckNotFound. l is not modified.
+func (l List) CheckOff(name string) (updated List, matched Item, result CheckResult) {
+	updated = l
+	updated.Items = append([]Item(nil), l.Items...)
+
+	target := normalizeName(name)
+	firstCheckedIdx := -1
+	for i := range updated.Items {
+		if normalizeName(updated.Items[i].Name) != target {
+			continue
+		}
+		if !updated.Items[i].Checked {
+			updated.Items[i].Checked = true
+			return updated, updated.Items[i], CheckChecked
+		}
+		if firstCheckedIdx == -1 {
+			firstCheckedIdx = i
+		}
+	}
+	if firstCheckedIdx != -1 {
+		return updated, updated.Items[firstCheckedIdx], CheckAlreadyChecked
+	}
+	return updated, Item{}, CheckNotFound
 }
 
 // Validate reports whether i is well formed: a non-blank Name, a positive finite Quantity, a
