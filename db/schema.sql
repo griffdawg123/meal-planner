@@ -328,6 +328,10 @@ CREATE TABLE IF NOT EXISTS model_provider (
                       CHECK (model = trim(model) AND model <> ''),
     api_key_ref  TEXT NOT NULL
                       DEFAULT '',
+    -- Per-call timeout in seconds; 0 means the application default (60s).
+    timeout_seconds INTEGER NOT NULL
+                      DEFAULT 0
+                      CHECK (timeout_seconds >= 0),
     updated_at   TEXT NOT NULL
                       DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
 

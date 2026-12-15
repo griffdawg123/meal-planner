@@ -4,18 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"time"
 )
 
 const (
-	defaultOpenAITimeout = 60 * time.Second
 	maxResponseBodyBytes = 1 << 20 // 1 MiB
 	maxErrorDetailBytes  = 512
+	// intentMaxTokens caps an intent classification reply. The JSON answer needs well under 100
+	// tokens, so a model that reaches the cap is thinking aloud rather than answering.
+	intentMaxTokens = 400
+	// noThinkDirective turns off Qwen3 thinking on servers that ignore chat_template_kwargs.
+	noThinkDirective = "/no_think"
 )
+
+// ErrResponseTruncated identifies a model reply that stopped before its JSON answer was complete,
+// usually because the model spent its token budget thinking.
+var ErrResponseTruncated = errors.New("model reply was cut off before it finished")
 
 // OpenAICompatibleProvider implements Provider against any OpenAI-compatible Chat Completions API
 // (such as OpenAI, Ollama, vLLM, or OpenRouter).
@@ -28,15 +36,14 @@ type OpenAICompatibleProvider struct {
 var _ Provider = (*OpenAICompatibleProvider)(nil)
 
 // NewOpenAICompatibleProvider creates a Provider backed by an OpenAI-compatible Chat Completions
-// endpoint described by config. If httpClient is nil, a default client with a 60-second timeout is
-// used. The API key is resolved from config.APIKey on each request rather than stored on the
+// endpoint described by config. If httpClient is nil, a client with config.Timeout() is used. The API key is resolved from config.APIKey on each request rather than stored on the
 // provider, so secret rotation takes effect without restarting.
 func NewOpenAICompatibleProvider(config ProviderConfig, httpClient *http.Client) (*OpenAICompatibleProvider, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultOpenAITimeout}
+		httpClient = &http.Client{Timeout: config.Timeout()}
 	}
 	return &OpenAICompatibleProvider{
 		config:      config,
@@ -48,14 +55,14 @@ func NewOpenAICompatibleProvider(config ProviderConfig, httpClient *http.Client)
 // GenerateRecipe asks the configured model to write a recipe for request and parses its JSON reply
 // into a Recipe. Callers must check the returned Recipe with ValidateRecipe before using it.
 func (p *OpenAICompatibleProvider) GenerateRecipe(ctx context.Context, request RecipeRequest) (Recipe, error) {
-	content, err := p.chatCompletion(ctx, recipeSystemPrompt, formatRecipeUserPrompt(request))
+	content, err := p.chatCompletion(ctx, recipeSystemPrompt, formatRecipeUserPrompt(request), 0)
 	if err != nil {
 		return Recipe{}, fmt.Errorf("generate recipe: %w", err)
 	}
 
 	var payload recipeJSON
-	if err := json.Unmarshal([]byte(stripCodeFence(content)), &payload); err != nil {
-		return Recipe{}, fmt.Errorf("generate recipe: parse model JSON: %w", err)
+	if err := decodeModelJSON(content, &payload); err != nil {
+		return Recipe{}, fmt.Errorf("generate recipe: %w", err)
 	}
 
 	ingredients := make([]Ingredient, len(payload.Ingredients))
@@ -81,14 +88,14 @@ func (p *OpenAICompatibleProvider) GenerateRecipe(ctx context.Context, request R
 // its JSON reply into an Intent. Callers must check the returned Intent with ValidateIntent before
 // using it.
 func (p *OpenAICompatibleProvider) ClassifyIntent(ctx context.Context, request IntentRequest) (Intent, error) {
-	content, err := p.chatCompletion(ctx, intentSystemPrompt, formatIntentUserPrompt(request))
+	content, err := p.chatCompletion(ctx, intentSystemPrompt, formatIntentUserPrompt(request), intentMaxTokens)
 	if err != nil {
 		return Intent{}, fmt.Errorf("classify intent: %w", err)
 	}
 
 	var payload intentJSON
-	if err := json.Unmarshal([]byte(stripCodeFence(content)), &payload); err != nil {
-		return Intent{}, fmt.Errorf("classify intent: parse model JSON: %w", err)
+	if err := decodeModelJSON(content, &payload); err != nil {
+		return Intent{}, fmt.Errorf("classify intent: %w", err)
 	}
 
 	return Intent{
@@ -99,7 +106,10 @@ func (p *OpenAICompatibleProvider) ClassifyIntent(ctx context.Context, request I
 	}, nil
 }
 
-func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+// chatCompletion sends one system and user prompt and returns the reply's content. maxTokens caps the
+// reply when positive, and only for providers that get the thinking hints: hosted OpenAI reasoning
+// models reject max_tokens. A reply the provider stopped at its token limit returns ErrResponseTruncated.
+func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
 	var apiKey string
 	if p.config.APIKey != "" {
 		var err error
@@ -109,14 +119,23 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 		}
 	}
 
-	body, err := json.Marshal(chatCompletionRequest{
+	request := chatCompletionRequest{
 		Model: p.config.Model,
 		Messages: []chatMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userPrompt},
 		},
 		ResponseFormat: &responseFormat{Type: "json_object"},
-	})
+	}
+	if sendsThinkingHints(p.config) {
+		// Every call here expects a short JSON answer, and a Qwen3 model that thinks first can spend
+		// minutes and its whole token budget before answering (#390). llama-server and vLLM read
+		// chat_template_kwargs; /no_think covers servers that ignore it.
+		request.ChatTemplateKwargs = &chatTemplateKwargs{EnableThinking: false}
+		request.MaxTokens = maxTokens
+		request.Messages[1].Content = strings.TrimRight(userPrompt, "\n") + "\n" + noThinkDirective
+	}
+	body, err := json.Marshal(request)
 	if err != nil {
 		return "", fmt.Errorf("marshal chat completion request: %w", err)
 	}
@@ -161,6 +180,9 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 	if len(completion.Choices) == 0 {
 		return "", fmt.Errorf("model provider response contained no choices")
 	}
+	if completion.Choices[0].FinishReason == "length" {
+		return "", fmt.Errorf("%w: reached the token limit", ErrResponseTruncated)
+	}
 	content := strings.TrimSpace(completion.Choices[0].Message.Content)
 	if content == "" {
 		return "", fmt.Errorf("model provider response contained empty message content")
@@ -199,6 +221,48 @@ func formatProviderErrorDetail(body []byte, secret string) string {
 	return detail
 }
 
+// sendsThinkingHints reports whether requests to config's provider carry the Qwen3 hints that turn
+// off thinking. Hosted OpenAI-compatible APIs get none: OpenAI rejects request fields it does not
+// know, and their models do not read /no_think.
+func sendsThinkingHints(config ProviderConfig) bool {
+	switch config.Provider {
+	case "custom":
+		return true
+	case "":
+		baseURL := strings.TrimRight(config.BaseURL, "/")
+		return baseURL != OpenAIPreset.BaseURL && baseURL != OpenRouterPreset.BaseURL
+	default:
+		return false
+	}
+}
+
+// decodeModelJSON parses a model's JSON answer into v after removing a leading think block and a
+// surrounding code fence. JSON that ends before it is complete returns ErrResponseTruncated.
+func decodeModelJSON(content string, v any) error {
+	data := stripCodeFence(stripThinkBlock(content))
+	if err := json.Unmarshal([]byte(data), v); err != nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) && syntaxErr.Offset >= int64(len(data)) {
+			return fmt.Errorf("parse model JSON: %w: %v", ErrResponseTruncated, err)
+		}
+		return fmt.Errorf("parse model JSON: %w", err)
+	}
+	return nil
+}
+
+// stripThinkBlock removes a leading <think>...</think> block, which Qwen3 emits (empty) even when
+// thinking is turned off with /no_think.
+func stripThinkBlock(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "<think>") {
+		return s
+	}
+	if _, after, ok := strings.Cut(s, "</think>"); ok {
+		return strings.TrimSpace(after)
+	}
+	return s
+}
+
 func stripCodeFence(s string) string {
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(s, "```") {
@@ -218,6 +282,12 @@ type chatCompletionRequest struct {
 	Messages       []chatMessage   `json:"messages"`
 	MaxTokens      int             `json:"max_tokens,omitempty"`
 	ResponseFormat *responseFormat `json:"response_format,omitempty"`
+	// ChatTemplateKwargs is passed to the model's chat template by llama-server and vLLM.
+	ChatTemplateKwargs *chatTemplateKwargs `json:"chat_template_kwargs,omitempty"`
+}
+
+type chatTemplateKwargs struct {
+	EnableThinking bool `json:"enable_thinking"`
 }
 
 type chatMessage struct {
@@ -232,7 +302,8 @@ type responseFormat struct {
 type chatCompletionResponse struct {
 	Model   string `json:"model,omitempty"`
 	Choices []struct {
-		Message chatMessage `json:"message"`
+		Message      chatMessage `json:"message"`
+		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
 }
 

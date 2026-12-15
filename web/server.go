@@ -627,13 +627,15 @@ type providerPresetResponse struct {
 }
 
 type providerResponse struct {
-	Configured bool                     `json:"configured"`
-	Source     string                   `json:"source"`
-	Provider   string                   `json:"provider,omitempty"`
-	BaseURL    string                   `json:"base_url,omitempty"`
-	Model      string                   `json:"model,omitempty"`
-	APIKeyRef  string                   `json:"api_key_ref,omitempty"`
-	Presets    []providerPresetResponse `json:"presets"`
+	Configured bool   `json:"configured"`
+	Source     string `json:"source"`
+	Provider   string `json:"provider,omitempty"`
+	BaseURL    string `json:"base_url,omitempty"`
+	Model      string `json:"model,omitempty"`
+	APIKeyRef  string `json:"api_key_ref,omitempty"`
+	// TimeoutSeconds is the per-call timeout; 0 means the default.
+	TimeoutSeconds int                      `json:"timeout_seconds,omitempty"`
+	Presets        []providerPresetResponse `json:"presets"`
 }
 
 var builtInProviderPresets = []providerPresetResponse{
@@ -671,11 +673,13 @@ func providerStatusResponse(cfg llm.ProviderConfig, source llm.ProviderSource) p
 		resp.BaseURL = cfg.BaseURL
 		resp.Model = cfg.Model
 		resp.APIKeyRef = string(cfg.APIKey)
+		resp.TimeoutSeconds = cfg.TimeoutSeconds
 	case llm.ProviderSourceDeployment:
 		resp.Configured = true
 		resp.Provider = effectiveProviderName(cfg)
 		resp.BaseURL = cfg.BaseURL
 		resp.Model = cfg.Model
+		resp.TimeoutSeconds = cfg.TimeoutSeconds
 		// Never expose deployment api_key_ref (operator env var name or file path) to household members.
 	}
 	return resp
@@ -705,6 +709,8 @@ type providerConfigRequest struct {
 	BaseURL   string `json:"base_url"`
 	Model     string `json:"model"`
 	APIKeyRef string `json:"api_key_ref"`
+	// TimeoutSeconds is the per-call timeout; 0 or omitted means the default.
+	TimeoutSeconds int `json:"timeout_seconds"`
 }
 
 func normalizeProviderInput(req providerConfigRequest) llm.ProviderConfig {
@@ -723,10 +729,11 @@ func normalizeProviderInput(req providerConfigRequest) llm.ProviderConfig {
 	}
 
 	return llm.ProviderConfig{
-		Provider: provider,
-		BaseURL:  baseURL,
-		Model:    model,
-		APIKey:   llm.SecretRef(apiKeyRef),
+		Provider:       provider,
+		BaseURL:        baseURL,
+		Model:          model,
+		APIKey:         llm.SecretRef(apiKeyRef),
+		TimeoutSeconds: req.TimeoutSeconds,
 	}
 }
 

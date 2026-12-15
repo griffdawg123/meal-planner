@@ -8,13 +8,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 )
 
 const (
-	defaultAnthropicTimeout = 60 * time.Second
-	anthropicAPIVersion     = "2023-06-01"
-	anthropicMaxTokens      = 4096
+	anthropicAPIVersion = "2023-06-01"
+	anthropicMaxTokens  = 4096
 )
 
 // AnthropicProvider implements Provider against the Anthropic Messages API.
@@ -27,15 +25,15 @@ type AnthropicProvider struct {
 var _ Provider = (*AnthropicProvider)(nil)
 
 // NewAnthropicProvider creates a Provider backed by an Anthropic Messages API endpoint described
-// by config (typically BaseURL "https://api.anthropic.com/v1"). If httpClient is nil, a default
-// client with a 60-second timeout is used. The API key is resolved from config.APIKey on each
+// by config (typically BaseURL "https://api.anthropic.com/v1"). If httpClient is nil, a client with
+// config.Timeout() is used. The API key is resolved from config.APIKey on each
 // request rather than stored on the provider, so secret rotation takes effect without restarting.
 func NewAnthropicProvider(config ProviderConfig, httpClient *http.Client) (*AnthropicProvider, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultAnthropicTimeout}
+		httpClient = &http.Client{Timeout: config.Timeout()}
 	}
 	return &AnthropicProvider{
 		config:      config,
