@@ -17,7 +17,25 @@
             <p class="subtitle">Sign in with a magic link to open your household chat.</p>
           </div>
         </div>
-        <form id="signin-form" class="signin-form" novalidate>
+        <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+          <button
+            id="tab-signin"
+            type="button"
+            class="auth-tab active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="signin-form"
+          >Sign in</button>
+          <button
+            id="tab-register"
+            type="button"
+            class="auth-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="register-form"
+          >Create household</button>
+        </div>
+        <form id="signin-form" class="signin-form" role="tabpanel" aria-labelledby="tab-signin" novalidate>
           <label for="email-input">Email address</label>
           <input
             id="email-input"
@@ -29,6 +47,44 @@
           >
           <button id="signin-submit" type="submit" class="btn-primary">Send magic link</button>
           <p id="signin-feedback" class="feedback" role="status" aria-live="polite"></p>
+        </form>
+        <form id="register-form" class="signin-form hidden" role="tabpanel" aria-labelledby="tab-register" novalidate>
+          <label for="register-household-name">Household name</label>
+          <input
+            id="register-household-name"
+            name="household_name"
+            type="text"
+            placeholder="The Smiths"
+            required
+          >
+          <label for="register-member-name">Your name</label>
+          <input
+            id="register-member-name"
+            name="member_name"
+            type="text"
+            autocomplete="name"
+            placeholder="Alex"
+            required
+          >
+          <label for="register-email">Email address</label>
+          <input
+            id="register-email"
+            name="email"
+            type="email"
+            autocomplete="email"
+            placeholder="you@example.com"
+            required
+          >
+          <label for="register-timezone">Timezone</label>
+          <input
+            id="register-timezone"
+            name="timezone"
+            type="text"
+            placeholder="UTC"
+            required
+          >
+          <button id="register-submit" type="submit" class="btn-primary">Create household</button>
+          <p id="register-feedback" class="feedback" role="status" aria-live="polite"></p>
         </form>
       </div>
     </section>
@@ -42,8 +98,41 @@
             <span class="status-dot">Household chat</span>
           </div>
         </div>
-        <button id="logout-btn" type="button" class="btn-secondary">Sign out</button>
+        <div class="header-actions">
+          <button id="members-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="members-panel">Members</button>
+          <button id="logout-btn" type="button" class="btn-secondary">Sign out</button>
+        </div>
       </header>
+
+      <section id="members-panel" class="members-panel hidden" aria-label="Household members">
+        <div class="members-section">
+          <h2>Household members</h2>
+          <ul id="members-list" class="members-list"></ul>
+        </div>
+        <form id="invite-form" class="invite-form" novalidate>
+          <h3>Invite a member</h3>
+          <div class="invite-fields">
+            <label for="invite-name" class="sr-only">Member name</label>
+            <input
+              id="invite-name"
+              name="name"
+              type="text"
+              placeholder="Name"
+              required
+            >
+            <label for="invite-email" class="sr-only">Email address</label>
+            <input
+              id="invite-email"
+              name="email"
+              type="email"
+              placeholder="member@example.com"
+              required
+            >
+            <button id="invite-submit" type="submit" class="btn-primary">Invite</button>
+          </div>
+          <p id="invite-feedback" class="feedback" role="status" aria-live="polite"></p>
+        </form>
+      </section>
 
       <main id="message-list" class="message-list" aria-live="polite">
         <div id="empty-state" class="empty-state">

@@ -304,6 +304,11 @@ func (s *Service) classifyLinkConflict(ctx context.Context, memberID, email stri
 	return fmt.Errorf("%w: link email: %v", ErrInternal, cause)
 }
 
+// NormalizeEmail validates and normalizes an email address for web identity matching.
+func NormalizeEmail(value string) (string, error) {
+	return normalizeEmail(value)
+}
+
 func normalizeEmail(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	address, err := mail.ParseAddress(value)

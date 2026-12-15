@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/griffdawg123/meal-planner/auth"
+	"github.com/griffdawg123/meal-planner/household"
 )
 
 // SessionCookieName is the HTTP cookie that carries the authenticated web session token.
@@ -73,6 +74,8 @@ type Message struct {
 type Config struct {
 	// Auth provides magic-link and session verification. Required.
 	Auth *auth.Service
+	// Households provides household registration and member management.
+	Households *household.Service
 	// MagicLinkSender delivers generated magic-link URLs. When nil, links are logged.
 	MagicLinkSender MagicLinkSender
 	// Responder generates assistant replies to chat messages. When nil, a default shell responder is used.
@@ -87,6 +90,7 @@ type Config struct {
 // Server handles HTTP requests for the web chat UI and magic-link authentication.
 type Server struct {
 	auth            *auth.Service
+	households      *household.Service
 	magicLinkSender MagicLinkSender
 	responder       ChatResponder
 	baseURL         string
@@ -108,6 +112,7 @@ func NewServer(cfg Config) *Server {
 
 	s := &Server{
 		auth:            cfg.Auth,
+		households:      cfg.Households,
 		magicLinkSender: cfg.MagicLinkSender,
 		responder:       responder,
 		baseURL:         strings.TrimRight(cfg.BaseURL, "/"),
@@ -148,12 +153,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{$}", s.handleIndex)
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(staticFS)))
 
+	s.mux.HandleFunc("POST /auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /auth/magic-link", s.handleMagicLinkRequest)
 	s.mux.HandleFunc("GET /auth/verify", s.handleMagicLinkVerify)
 	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
 
 	s.mux.HandleFunc("GET /api/messages", s.handleListMessages)
 	s.mux.HandleFunc("POST /api/chat", s.handleChat)
+	s.mux.HandleFunc("GET /api/members", s.handleListMembers)
+	s.mux.HandleFunc("POST /api/members", s.handleAddMember)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +173,104 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+const registerGenericMessage = "If your details are valid, a sign-in link has been sent."
+
+type registerRequest struct {
+	HouseholdName string `json:"household_name"`
+	MemberName    string `json:"member_name"`
+	Email         string `json:"email"`
+	Timezone      string `json:"timezone"`
+}
+
+type memberResponse struct {
+	ID          string `json:"id"`
+	HouseholdID string `json:"household_id"`
+	Name        string `json:"name"`
+}
+
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "household registration is unavailable")
+		return
+	}
+
+	req, err := readRegisterRequest(w, r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	householdName := strings.TrimSpace(req.HouseholdName)
+	if householdName == "" {
+		writeJSONError(w, http.StatusBadRequest, "household name is required")
+		return
+	}
+	memberName := strings.TrimSpace(req.MemberName)
+	if memberName == "" {
+		writeJSONError(w, http.StatusBadRequest, "member name is required")
+		return
+	}
+	timezone := strings.TrimSpace(req.Timezone)
+	if timezone == "" {
+		writeJSONError(w, http.StatusBadRequest, "timezone is required")
+		return
+	}
+	if _, err := time.LoadLocation(timezone); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "valid IANA timezone is required")
+		return
+	}
+	email, err := auth.NormalizeEmail(req.Email)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "valid email is required")
+		return
+	}
+
+	hh, err := s.households.CreateHousehold(r.Context(), householdName, timezone, memberName)
+	if err != nil {
+		if errors.Is(err, household.ErrInvalidInput) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not create household")
+		return
+	}
+
+	if err := s.auth.LinkEmail(r.Context(), hh.ID, hh.CreatorID, email); err != nil {
+		if delErr := s.households.DeleteHousehold(r.Context(), hh.ID); delErr != nil {
+			log.Printf("web: cleanup household %s after link failure: %v", hh.ID, delErr)
+		}
+		switch {
+		case errors.Is(err, auth.ErrEmailAlreadyLinked):
+			// Do not reveal whether an email address is already linked.
+			writeJSON(w, http.StatusOK, map[string]string{
+				"status":  "ok",
+				"message": registerGenericMessage,
+			})
+		case errors.Is(err, auth.ErrInvalidInput):
+			writeJSONError(w, http.StatusBadRequest, "valid email is required")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "could not link email")
+		}
+		return
+	}
+
+	token, err := s.auth.RequestMagicLink(r.Context(), email)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not create magic link")
+		return
+	}
+
+	if err := s.deliverMagicLink(r, email, token); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not deliver magic link")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"message": registerGenericMessage,
+	})
 }
 
 func (s *Server) handleMagicLinkRequest(w http.ResponseWriter, r *http.Request) {
@@ -191,20 +297,24 @@ func (s *Server) handleMagicLinkRequest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	verifyURL := s.buildVerifyURL(r, token)
-	if s.magicLinkSender != nil {
-		if err := s.magicLinkSender.SendMagicLink(r.Context(), email, verifyURL); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "could not deliver magic link")
-			return
-		}
-	} else {
-		log.Printf("web: magic link for %s: %s", email, verifyURL)
+	if err := s.deliverMagicLink(r, email, token); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not deliver magic link")
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":  "ok",
 		"message": "If that email is linked to a household, a sign-in link has been sent.",
 	})
+}
+
+func (s *Server) deliverMagicLink(r *http.Request, email, token string) error {
+	verifyURL := s.buildVerifyURL(r, token)
+	if s.magicLinkSender != nil {
+		return s.magicLinkSender.SendMagicLink(r.Context(), email, verifyURL)
+	}
+	log.Printf("web: magic link for %s: %s", email, verifyURL)
+	return nil
 }
 
 func (s *Server) handleMagicLinkVerify(w http.ResponseWriter, r *http.Request) {
@@ -322,6 +432,113 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "member management is unavailable")
+		return
+	}
+
+	members, err := s.households.ListMembers(r.Context(), principal.HouseholdID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list members")
+		return
+	}
+
+	result := make([]memberResponse, 0, len(members))
+	for _, m := range members {
+		result = append(result, memberResponse{
+			ID:          m.ID,
+			HouseholdID: m.HouseholdID,
+			Name:        m.Name,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"members": result,
+	})
+}
+
+func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "member management is unavailable")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeJSONError(w, http.StatusBadRequest, "member name is required")
+		return
+	}
+	email, err := auth.NormalizeEmail(req.Email)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "valid email is required")
+		return
+	}
+
+	member, err := s.households.AddMember(r.Context(), principal.HouseholdID, name)
+	if err != nil {
+		if errors.Is(err, household.ErrInvalidInput) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not add member")
+		return
+	}
+
+	if err := s.auth.LinkEmail(r.Context(), principal.HouseholdID, member.ID, email); err != nil {
+		if rmErr := s.households.RemoveMember(r.Context(), principal.HouseholdID, member.ID); rmErr != nil {
+			log.Printf("web: cleanup member %s after link failure: %v", member.ID, rmErr)
+		}
+		switch {
+		case errors.Is(err, auth.ErrEmailAlreadyLinked):
+			writeJSONError(w, http.StatusConflict, "email is already linked to a member")
+		case errors.Is(err, auth.ErrInvalidInput):
+			writeJSONError(w, http.StatusBadRequest, "valid email is required")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "could not link email")
+		}
+		return
+	}
+
+	token, err := s.auth.RequestMagicLink(r.Context(), email)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not create magic link")
+		return
+	}
+
+	if err := s.deliverMagicLink(r, email, token); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not deliver magic link")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"member": memberResponse{
+			ID:          member.ID,
+			HouseholdID: member.HouseholdID,
+			Name:        member.Name,
+		},
+		"message": "Member invited and sign-in link sent.",
+	})
+}
+
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {
 	cookie, err := r.Cookie(SessionCookieName)
 	if err != nil || cookie.Value == "" {
@@ -359,6 +576,27 @@ func (s *Server) isSecureRequest(r *http.Request) bool {
 		return true
 	}
 	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func readRegisterRequest(w http.ResponseWriter, r *http.Request) (registerRequest, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+		if err := r.ParseForm(); err != nil {
+			return registerRequest{}, err
+		}
+		return registerRequest{
+			HouseholdName: r.FormValue("household_name"),
+			MemberName:    r.FormValue("member_name"),
+			Email:         r.FormValue("email"),
+			Timezone:      r.FormValue("timezone"),
+		}, nil
+	}
+	var payload registerRequest
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		return registerRequest{}, err
+	}
+	return payload, nil
 }
 
 func readEmailField(w http.ResponseWriter, r *http.Request) (string, error) {
