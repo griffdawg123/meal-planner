@@ -34,19 +34,40 @@ type HouseholdResponder struct {
 	recipes         *recipe.Service
 	resolveProvider ProviderResolver
 	providerConfigs *llm.ProviderConfigs
+	now             func() time.Time
 
-	mu    sync.RWMutex
-	lists map[string]*shoppinglist.List
+	mu             sync.RWMutex
+	lists          map[string]*shoppinglist.List
+	confirmedPlans map[string]string
 }
 
 // NewHouseholdResponder returns a ChatResponder backed by households, planner, and recipes.
 func NewHouseholdResponder(households *household.Service, planner *household.Planner, recipes *recipe.Service) *HouseholdResponder {
 	return &HouseholdResponder{
-		households: households,
-		planner:    planner,
-		recipes:    recipes,
-		lists:      make(map[string]*shoppinglist.List),
+		households:     households,
+		planner:        planner,
+		recipes:        recipes,
+		now:            time.Now,
+		lists:          make(map[string]*shoppinglist.List),
+		confirmedPlans: make(map[string]string),
 	}
+}
+
+// WithNow configures the clock used for date checks (such as rejecting past away dates).
+func (r *HouseholdResponder) WithNow(now func() time.Time) *HouseholdResponder {
+	if now == nil {
+		r.now = time.Now
+		return r
+	}
+	r.now = now
+	return r
+}
+
+func (r *HouseholdResponder) currentTime() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 // WithProviderResolver configures an optional per-household LLM provider resolver for unmatched
@@ -223,11 +244,12 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 		if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
 			return formatHouseholdError(err), true
 		}
-		if err := r.households.RecordAwayNights(ctx, principal.HouseholdID, away.MemberID, away.Nights...); err != nil {
-			return formatHouseholdError(err), true
+		newNights, alreadyMarked, errReply := r.applyAwayNights(ctx, principal.HouseholdID, away.MemberID, away.Nights)
+		if errReply != "" {
+			return errReply, true
 		}
 		if away.MemberID == principal.MemberID {
-			return fmt.Sprintf("Got it, I've marked you away on %s.", strings.Join(away.Nights, ", ")), true
+			return formatAwayReply("you", "You're", "you were", newNights, alreadyMarked), true
 		}
 		targetName := away.MemberID
 		for _, m := range members {
@@ -236,7 +258,7 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 				break
 			}
 		}
-		return fmt.Sprintf("Got it, I've marked %s away on %s.", targetName, strings.Join(away.Nights, ", ")), true
+		return formatAwayReply(targetName, targetName+" is", targetName+" was", newNights, alreadyMarked), true
 
 	case llm.IntentReplaceDinner:
 		change, err := llm.ChangeFor(req, intent)
@@ -297,17 +319,88 @@ func FormatDraftPlan(dinners []household.DraftDinner) string {
 }
 
 func (r *HouseholdResponder) handleAwayNights(ctx context.Context, principal auth.Principal, message string) (string, error) {
-	nights := datePattern.FindAllString(message, -1)
-	if len(nights) == 0 {
+	rawNights := datePattern.FindAllString(message, -1)
+	if len(rawNights) == 0 {
 		return "Please include at least one date in YYYY-MM-DD format, for example: away 2026-04-20", nil
 	}
 	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
 		return formatHouseholdError(err), nil
 	}
-	if err := r.households.RecordAwayNights(ctx, principal.HouseholdID, principal.MemberID, nights...); err != nil {
-		return formatHouseholdError(err), nil
+	newNights, alreadyMarked, errReply := r.applyAwayNights(ctx, principal.HouseholdID, principal.MemberID, rawNights)
+	if errReply != "" {
+		return errReply, nil
 	}
-	return fmt.Sprintf("Got it, I've marked you away on %s.", strings.Join(nights, ", ")), nil
+	return formatAwayReply("you", "You're", "you were", newNights, alreadyMarked), nil
+}
+
+func (r *HouseholdResponder) applyAwayNights(ctx context.Context, householdID, memberID string, rawNights []string) (newNights, alreadyMarked []string, errReply string) {
+	seen := make(map[string]struct{}, len(rawNights))
+	nights := make([]string, 0, len(rawNights))
+	for _, n := range rawNights {
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		nights = append(nights, n)
+	}
+
+	today := r.currentTime().UTC().Format(time.DateOnly)
+	var pastNights []string
+	minNight, maxNight := nights[0], nights[0]
+	for _, n := range nights {
+		if _, err := time.Parse(time.DateOnly, n); err != nil {
+			return nil, nil, fmt.Sprintf("Date %q isn't a valid YYYY-MM-DD date, so nothing was changed.", n)
+		}
+		if n < today {
+			pastNights = append(pastNights, n)
+		}
+		if n < minNight {
+			minNight = n
+		}
+		if n > maxNight {
+			maxNight = n
+		}
+	}
+	if len(pastNights) > 0 {
+		return nil, nil, fmt.Sprintf("I can't mark past dates as away (%s). Please use today (%s) or a future date.", strings.Join(pastNights, ", "), today)
+	}
+
+	existing, err := r.households.ListAwayNights(ctx, householdID, minNight, maxNight)
+	if err != nil {
+		return nil, nil, formatHouseholdError(err)
+	}
+	alreadySet := make(map[string]struct{}, len(existing))
+	for _, a := range existing {
+		if a.MemberID == memberID {
+			alreadySet[a.Night] = struct{}{}
+		}
+	}
+
+	for _, n := range nights {
+		if _, ok := alreadySet[n]; ok {
+			alreadyMarked = append(alreadyMarked, n)
+		} else {
+			newNights = append(newNights, n)
+		}
+	}
+
+	if len(newNights) == 0 {
+		return nil, alreadyMarked, ""
+	}
+	if err := r.households.RecordAwayNights(ctx, householdID, memberID, newNights...); err != nil {
+		return nil, nil, formatHouseholdError(err)
+	}
+	return newNights, alreadyMarked, ""
+}
+
+func formatAwayReply(object, presentSubject, pastSubject string, newNights, alreadyMarked []string) string {
+	if len(newNights) == 0 {
+		return fmt.Sprintf("%s already marked away on %s.", presentSubject, strings.Join(alreadyMarked, ", "))
+	}
+	if len(alreadyMarked) > 0 {
+		return fmt.Sprintf("Got it, I've marked %s away on %s (%s already marked away on %s).", object, strings.Join(newNights, ", "), pastSubject, strings.Join(alreadyMarked, ", "))
+	}
+	return fmt.Sprintf("Got it, I've marked %s away on %s.", object, strings.Join(newNights, ", "))
 }
 
 func (r *HouseholdResponder) handleReplaceDinner(ctx context.Context, principal auth.Principal, message string) (string, error) {
@@ -381,10 +474,47 @@ func (r *HouseholdResponder) resolveMeal(ctx context.Context, householdID, spec 
 }
 
 func (r *HouseholdResponder) handleConfirmPlan(ctx context.Context, principal auth.Principal) (string, error) {
+	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+		return formatHouseholdError(err), nil
+	}
+	dinners, err := r.households.DraftDinners(ctx, principal.HouseholdID)
+	if err != nil {
+		return formatHouseholdError(err), nil
+	}
+	if len(dinners) == 0 {
+		return "There is no draft plan to confirm yet for your household.", nil
+	}
+
+	fp := draftPlanFingerprint(dinners)
+	r.mu.RLock()
+	alreadyConfirmed := r.confirmedPlans[principal.HouseholdID] == fp
+	r.mu.RUnlock()
+	if alreadyConfirmed {
+		return "The current draft plan is already confirmed.", nil
+	}
+
 	if err := r.planner.ConfirmPlan(ctx, principal.HouseholdID, principal.MemberID); err != nil {
 		return formatHouseholdError(err), nil
 	}
+
+	r.mu.Lock()
+	r.confirmedPlans[principal.HouseholdID] = fp
+	r.mu.Unlock()
+
 	return "Thanks, the plan is confirmed. I'll let everyone know when the recipes and shopping list are ready.", nil
+}
+
+func draftPlanFingerprint(dinners []household.DraftDinner) string {
+	var b strings.Builder
+	for _, d := range dinners {
+		b.WriteString(d.Night)
+		b.WriteByte('\x00')
+		b.WriteString(d.Title)
+		b.WriteByte('\x00')
+		b.WriteString(d.Description)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func (r *HouseholdResponder) handleListRecipes(ctx context.Context, principal auth.Principal) (string, error) {
@@ -415,7 +545,7 @@ func (r *HouseholdResponder) handleViewRecipe(ctx context.Context, principal aut
 	if r.recipes == nil {
 		return "Recipe storage is not configured.", nil
 	}
-	query := stripCommandPrefix(message, []string{"view recipe ", "show recipe ", "recipe "})
+	query := stripCommandPrefix(message, []string{"view recipe ", "show recipe ", "recipe ", "view recipe", "show recipe", "recipe"})
 	if query == "" {
 		return "Please name the recipe you want to view, for example: recipe Roast Chicken", nil
 	}
@@ -518,6 +648,8 @@ func (r *HouseholdResponder) handleAddShoppingItem(principal auth.Principal, mes
 		"put ",
 		"buy ",
 		"need ",
+		"shopping list add",
+		"add",
 	})
 	name = stripCommandSuffix(name, shoppingListAddSuffixes)
 	if name == "" {
@@ -540,15 +672,19 @@ func (r *HouseholdResponder) handleAddShoppingItem(principal auth.Principal, mes
 		list = &shoppinglist.List{
 			ID:          uuid.NewString(),
 			HouseholdID: principal.HouseholdID,
-			Week:        time.Now().UTC().Format("2006-01-02"),
+			Week:        r.currentTime().UTC().Format("2006-01-02"),
 			Status:      shoppinglist.ListOpen,
 		}
 		r.lists[principal.HouseholdID] = list
 	}
-	list.Items = append(list.Items, item)
+	updated, result, merged := list.AddItem(item)
+	*list = updated
 	r.mu.Unlock()
 
-	return fmt.Sprintf("Added %q to your shopping list.", item.Name)
+	if merged && result.Quantity > 1 {
+		return fmt.Sprintf("Updated %q on your shopping list (quantity: %s).", result.Name, formatQuantity(result.Quantity))
+	}
+	return fmt.Sprintf("Added %q to your shopping list.", result.Name)
 }
 
 func (r *HouseholdResponder) handleCheckOffItem(principal auth.Principal, message string) string {
@@ -573,13 +709,16 @@ func (r *HouseholdResponder) handleCheckOffItem(principal auth.Principal, messag
 	if list == nil {
 		return fmt.Sprintf("I couldn't find %q on your shopping list.", name)
 	}
-	for i := range list.Items {
-		if strings.EqualFold(strings.TrimSpace(list.Items[i].Name), name) {
-			list.Items[i].Checked = true
-			return fmt.Sprintf("Checked off %q on your shopping list.", list.Items[i].Name)
-		}
+	updated, matched, result := list.CheckOff(name)
+	switch result {
+	case shoppinglist.CheckChecked:
+		*list = updated
+		return fmt.Sprintf("Checked off %q on your shopping list.", matched.Name)
+	case shoppinglist.CheckAlreadyChecked:
+		return fmt.Sprintf("%q is already checked off on your shopping list.", matched.Name)
+	default:
+		return fmt.Sprintf("I couldn't find %q on your shopping list.", name)
 	}
-	return fmt.Sprintf("I couldn't find %q on your shopping list.", name)
 }
 
 func (r *HouseholdResponder) handleClearShoppingList(ctx context.Context, principal auth.Principal) (string, error) {
@@ -695,7 +834,10 @@ func isListRecipesCommand(lower string) bool {
 }
 
 func isViewRecipeCommand(lower string) bool {
-	return strings.HasPrefix(lower, "recipe ") ||
+	return lower == "recipe" ||
+		lower == "view recipe" ||
+		lower == "show recipe" ||
+		strings.HasPrefix(lower, "recipe ") ||
 		strings.HasPrefix(lower, "view recipe ") ||
 		strings.HasPrefix(lower, "show recipe ")
 }
@@ -737,6 +879,9 @@ func isClearCheckedShoppingListCommand(lower string) bool {
 }
 
 func isAddShoppingItemCommand(lower string) bool {
+	if lower == "add" || lower == "shopping list add" {
+		return true
+	}
 	for _, prefix := range []string{
 		"shopping list add ",
 		"add ",

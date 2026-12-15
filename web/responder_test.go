@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
@@ -176,12 +177,13 @@ func TestDeterministicShoppingListAndCommandParsing(t *testing.T) {
 	}
 
 	// Deterministic away nights and dinner replacement with explicit YYYY-MM-DD.
-	reply, err := f.responder.Respond(ctx, f.principal, "I'm away 2026-04-20!")
+	futureNight := time.Now().UTC().AddDate(0, 0, 7).Format(time.DateOnly)
+	reply, err := f.responder.Respond(ctx, f.principal, "I'm away "+futureNight+"!")
 	if err != nil {
 		t.Fatalf("away error: %v", err)
 	}
-	if !strings.Contains(reply, "2026-04-20") {
-		t.Fatalf("away reply = %q, want 2026-04-20", reply)
+	if !strings.Contains(reply, "marked you away") || !strings.Contains(reply, futureNight) {
+		t.Fatalf("away reply = %q, want confirmation for %s", reply, futureNight)
 	}
 
 	reply, err = f.responder.Respond(ctx, f.principal, "swap 2026-04-21 to Veggie Tacos.")
@@ -202,6 +204,9 @@ func TestDeterministicShoppingListAndCommandParsing(t *testing.T) {
 func TestLLMFallbackMarkAwayAndPermissions(t *testing.T) {
 	ctx := context.Background()
 	f := newResponderFixture(t)
+	f.responder.WithNow(func() time.Time {
+		return time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+	})
 
 	fake := &fakeLLMProvider{
 		classify: func(_ context.Context, req llm.IntentRequest) (llm.Intent, error) {
@@ -638,4 +643,175 @@ func TestLLMFallbackExposesActionableSecretSafeErrors(t *testing.T) {
 			t.Fatalf("reply leaked deployment api_key_ref: %q", reply)
 		}
 	})
+}
+
+func TestConfirmPlanRequiresDraftAndPreventsDuplicateConfirmation(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+
+	// Fresh household with no draft plan.
+	emptyHH, err := f.households.CreateHousehold(ctx, "Empty Home", "UTC", "Taylor")
+	if err != nil {
+		t.Fatalf("create empty household: %v", err)
+	}
+	members, err := f.households.ListMembers(ctx, emptyHH.ID)
+	if err != nil || len(members) == 0 {
+		t.Fatalf("list members: %v", err)
+	}
+	emptyPrincipal := auth.Principal{HouseholdID: emptyHH.ID, MemberID: members[0].ID}
+
+	reply, err := f.responder.Respond(ctx, emptyPrincipal, "confirm plan")
+	if err != nil {
+		t.Fatalf("confirm without draft error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "no draft plan") {
+		t.Fatalf("confirm without draft reply = %q, want no draft plan explanation", reply)
+	}
+
+	// Household with a draft plan: first confirmation succeeds, second reports already confirmed.
+	reply, err = f.responder.Respond(ctx, f.principal, "confirm plan")
+	if err != nil {
+		t.Fatalf("first confirm error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "plan is confirmed") {
+		t.Fatalf("first confirm reply = %q, want plan is confirmed", reply)
+	}
+
+	reply, err = f.responder.Respond(ctx, f.principal, "confirm plan")
+	if err != nil {
+		t.Fatalf("second confirm error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "already confirmed") {
+		t.Fatalf("second confirm reply = %q, want already confirmed", reply)
+	}
+
+	// Revising the draft allows confirming the updated plan.
+	if _, err := f.responder.Respond(ctx, f.principal, "replace 2026-04-21 with Veggie Tacos"); err != nil {
+		t.Fatalf("replace error: %v", err)
+	}
+	reply, err = f.responder.Respond(ctx, f.principal, "confirm plan")
+	if err != nil {
+		t.Fatalf("confirm after revise error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "plan is confirmed") {
+		t.Fatalf("confirm after revise reply = %q, want plan is confirmed", reply)
+	}
+}
+
+func TestAwayRejectsPastDatesAndHandlesDuplicates(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+	f.responder.WithNow(func() time.Time {
+		return time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	})
+
+	// Past date is rejected and not persisted.
+	reply, err := f.responder.Respond(ctx, f.principal, "away 2020-01-01")
+	if err != nil {
+		t.Fatalf("past away error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "past date") {
+		t.Fatalf("past away reply = %q, want past date rejection", reply)
+	}
+	away, err := f.households.ListAwayNights(ctx, f.hh.ID, "2020-01-01", "2020-01-01")
+	if err != nil || len(away) != 0 {
+		t.Fatalf("past away persisted = %+v (err=%v), want none", away, err)
+	}
+
+	// Future date succeeds on first call and reports already marked on second call.
+	reply, err = f.responder.Respond(ctx, f.principal, "away 2026-12-18")
+	if err != nil {
+		t.Fatalf("first away error: %v", err)
+	}
+	if !strings.Contains(reply, "marked you away on 2026-12-18") {
+		t.Fatalf("first away reply = %q, want confirmation", reply)
+	}
+
+	reply, err = f.responder.Respond(ctx, f.principal, "away 2026-12-18")
+	if err != nil {
+		t.Fatalf("duplicate away error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "already marked away") {
+		t.Fatalf("duplicate away reply = %q, want already marked away", reply)
+	}
+
+	// Past date via LLM mark_away fallback is also rejected and not persisted.
+	f.responder.WithProvider(&fakeLLMProvider{
+		classify: func(_ context.Context, req llm.IntentRequest) (llm.Intent, error) {
+			return llm.Intent{
+				Kind:     llm.IntentMarkAway,
+				MemberID: req.Sender.ID,
+				Nights:   []string{"2020-01-01"},
+			}, nil
+		},
+	})
+	reply, err = f.responder.Respond(ctx, f.principal, "I was away on New Year's Day 2020")
+	if err != nil {
+		t.Fatalf("llm past away error: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(reply), "past date") {
+		t.Fatalf("llm past away reply = %q, want past date rejection", reply)
+	}
+	away, err = f.households.ListAwayNights(ctx, f.hh.ID, "2020-01-01", "2020-01-01")
+	if err != nil || len(away) != 0 {
+		t.Fatalf("llm past away persisted = %+v (err=%v), want none", away, err)
+	}
+}
+
+func TestShoppingListAddDedupesAndCheckHandlesAlreadyChecked(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+
+	reply, err := f.responder.Respond(ctx, f.principal, "add milk")
+	if err != nil || reply != `Added "milk" to your shopping list.` {
+		t.Fatalf("first add milk = %q (%v)", reply, err)
+	}
+
+	reply, err = f.responder.Respond(ctx, f.principal, "add Milk")
+	if err != nil || reply != `Updated "milk" on your shopping list (quantity: 2).` {
+		t.Fatalf("second add Milk = %q (%v)", reply, err)
+	}
+
+	view, err := f.responder.Respond(ctx, f.principal, "shopping list")
+	if err != nil {
+		t.Fatalf("view list error: %v", err)
+	}
+	if strings.Count(strings.ToLower(view), "milk") != 1 || !strings.Contains(view, "(2)") {
+		t.Fatalf("shopping list = %q, want single merged milk row with (2)", view)
+	}
+
+	reply, err = f.responder.Respond(ctx, f.principal, "check milk")
+	if err != nil || reply != `Checked off "milk" on your shopping list.` {
+		t.Fatalf("first check milk = %q (%v)", reply, err)
+	}
+
+	reply, err = f.responder.Respond(ctx, f.principal, "check milk")
+	if err != nil || reply != `"milk" is already checked off on your shopping list.` {
+		t.Fatalf("second check milk = %q (%v)", reply, err)
+	}
+}
+
+func TestBareAddAndRecipeCommandsPromptSpecifically(t *testing.T) {
+	ctx := context.Background()
+	f := newResponderFixture(t)
+
+	for _, cmd := range []string{"add", "ADD", "shopping list add"} {
+		reply, err := f.responder.Respond(ctx, f.principal, cmd)
+		if err != nil {
+			t.Fatalf("Respond(%q) error: %v", cmd, err)
+		}
+		if strings.Contains(reply, "I didn't understand") || !strings.Contains(strings.ToLower(reply), "what item to add") {
+			t.Fatalf("Respond(%q) = %q, want targeted add prompt", cmd, reply)
+		}
+	}
+
+	for _, cmd := range []string{"recipe", "RECIPE", "view recipe", "show recipe"} {
+		reply, err := f.responder.Respond(ctx, f.principal, cmd)
+		if err != nil {
+			t.Fatalf("Respond(%q) error: %v", cmd, err)
+		}
+		if strings.Contains(reply, "I didn't understand") || !strings.Contains(strings.ToLower(reply), "name the recipe") {
+			t.Fatalf("Respond(%q) = %q, want targeted recipe prompt", cmd, reply)
+		}
+	}
 }

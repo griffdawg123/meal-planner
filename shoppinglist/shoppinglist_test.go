@@ -268,3 +268,64 @@ func TestListClearChecked(t *testing.T) {
 		t.Fatalf("second ClearChecked().Items = %+v, want [eggs, bread]", again.Items)
 	}
 }
+
+func TestListAddItemAndCheckOff(t *testing.T) {
+	list := List{
+		ID:          "list-1",
+		HouseholdID: "hh-1",
+		Week:        "2026-12-15",
+		Status:      ListOpen,
+	}
+
+	// Adding a new item appends it.
+	list, item, merged := list.AddItem(Item{
+		ID: "1", Name: "milk", Quantity: 1, Origin: ItemManual,
+	})
+	if merged || len(list.Items) != 1 || item.Quantity != 1 {
+		t.Fatalf("first AddItem = (len=%d, qty=%v, merged=%v), want (1, 1, false)", len(list.Items), item.Quantity, merged)
+	}
+
+	// Adding the same item (different case/whitespace) merges into the existing unchecked row.
+	list, item, merged = list.AddItem(Item{
+		ID: "2", Name: " Milk ", Quantity: 1, Origin: ItemManual,
+	})
+	if !merged || len(list.Items) != 1 || item.Quantity != 2 {
+		t.Fatalf("second AddItem = (len=%d, qty=%v, merged=%v), want (1, 2, true)", len(list.Items), item.Quantity, merged)
+	}
+
+	// Checking off marks the unchecked item.
+	list, matched, res := list.CheckOff("MILK")
+	if res != CheckChecked || matched.Name != "milk" || !list.Items[0].Checked {
+		t.Fatalf("first CheckOff = (%v, %+v), want CheckChecked", res, matched)
+	}
+
+	// Checking off again reports CheckAlreadyChecked.
+	list, matched, res = list.CheckOff("milk")
+	if res != CheckAlreadyChecked || matched.Name != "milk" {
+		t.Fatalf("second CheckOff = (%v, %+v), want CheckAlreadyChecked", res, matched)
+	}
+
+	// Adding an item that is currently checked re-opens it without creating a duplicate row.
+	list, item, merged = list.AddItem(Item{
+		ID: "3", Name: "milk", Quantity: 1, Origin: ItemManual,
+	})
+	if !merged || len(list.Items) != 1 || list.Items[0].Checked || item.Quantity != 1 {
+		t.Fatalf("re-add checked = (len=%d, checked=%v, qty=%v, merged=%v), want (1, false, 1, true)", len(list.Items), list.Items[0].Checked, item.Quantity, merged)
+	}
+
+	// CheckOff skips an already-checked row and checks the next unchecked matching row.
+	list.Items = []Item{
+		{ID: "a", Name: "milk", Quantity: 1, Unit: "L", Checked: true, Origin: ItemManual},
+		{ID: "b", Name: "milk", Quantity: 1, Unit: "carton", Checked: false, Origin: ItemManual},
+	}
+	list, matched, res = list.CheckOff("milk")
+	if res != CheckChecked || matched.ID != "b" || !list.Items[1].Checked {
+		t.Fatalf("CheckOff with mixed rows = (%v, %+v), want CheckChecked on item b", res, matched)
+	}
+
+	// CheckOff on missing item returns CheckNotFound.
+	_, _, res = list.CheckOff("bread")
+	if res != CheckNotFound {
+		t.Fatalf("CheckOff missing = %v, want CheckNotFound", res)
+	}
+}
