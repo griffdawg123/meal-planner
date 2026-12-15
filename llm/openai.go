@@ -483,10 +483,12 @@ const recipeSystemPrompt = `You are a meal-planning assistant. Return only a sin
 - "conflicts": array of preference values this recipe violates (must not violate any hard constraint)`
 
 const intentSystemPrompt = `You are a meal-planning assistant classifying a household member's chat message. Return only a single JSON object with keys:
-- "kind": one of "mark_away", "replace_dinner", "confirm_plan", "unknown"
+- "kind": one of "create_plan", "mark_away", "replace_dinner", "confirm_plan", "unknown"
+  - Use "create_plan" when the member asks to plan, generate, or create dinners or a weekly meal plan (for example "plan dinners for this week" or "plan dinners for this week for 2 people, vegetarian on weekdays"). Never classify a request to create or generate a plan as "confirm_plan".
+  - Use "confirm_plan" only when the member asks to confirm or approve an existing draft plan.
 - "member_id": string member ID from the provided household members (for "mark_away")
 - "nights": array of "YYYY-MM-DD" date strings (for "mark_away" or a single night for "replace_dinner")
-- "request": string describing the requested replacement dinner (for "replace_dinner")`
+- "request": string describing the requested replacement dinner (for "replace_dinner") or optional planning preferences (for "create_plan")`
 
 func formatRecipeUserPrompt(req RecipeRequest) string {
 	var b strings.Builder

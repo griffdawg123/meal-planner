@@ -477,3 +477,38 @@ func TestUATClearShoppingListFlow(t *testing.T) {
 		t.Fatalf("second clear reply = %q, want %q", againReply, "Your shopping list is already empty.")
 	}
 }
+
+func TestUATPlanWeekSwapConfirmFlow(t *testing.T) {
+	env := newUATEnv(t)
+
+	env.createLinkedMember(t, "Weekly Plan Home", "Alice", "alice-plan@example.com")
+	cookie := env.signIn(t, "alice-plan@example.com")
+
+	// 1. Natural-language request without a configured model provider gives clear Model settings onboarding.
+	nlReply := env.sendChat(t, cookie, "plan dinners for this week for 2 people")
+	if !strings.Contains(nlReply, "Model") || !strings.Contains(nlReply, "plan week") {
+		t.Fatalf("no-provider NL reply = %q, want Model settings and plan week guidance", nlReply)
+	}
+
+	// 2. Generate a 7-night draft plan deterministically via `plan week`.
+	planReply := env.sendChat(t, cookie, "plan week")
+	if !strings.Contains(planReply, "Current draft plan:") {
+		t.Fatalf("plan week reply = %q, want formatted draft plan", planReply)
+	}
+	today := time.Now().UTC().Format(time.DateOnly)
+	if !strings.Contains(planReply, today) {
+		t.Fatalf("plan week reply = %q, want today (%s)", planReply, today)
+	}
+
+	// 3. Swap tonight's dinner using `replace`.
+	swapReply := env.sendChat(t, cookie, "replace "+today+" with Veggie Tacos")
+	if !strings.Contains(swapReply, "Veggie Tacos") {
+		t.Fatalf("replace reply = %q, want Veggie Tacos", swapReply)
+	}
+
+	// 4. Confirm the draft plan.
+	confirmReply := env.sendChat(t, cookie, "confirm plan")
+	if !strings.Contains(strings.ToLower(confirmReply), "confirmed") {
+		t.Fatalf("confirm plan reply = %q, want confirmation", confirmReply)
+	}
+}

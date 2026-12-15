@@ -89,6 +89,8 @@ func TestValidateIntent(t *testing.T) {
 	}{
 		{"another member away on several nights", llm.Intent{Kind: llm.IntentMarkAway, MemberID: alex.ID, Nights: []string{"2026-10-06", "2026-10-07"}}},
 		{"replace one night", llm.Intent{Kind: llm.IntentReplaceDinner, Nights: []string{"2026-10-09"}, Request: "something vegetarian"}},
+		{"create plan", llm.Intent{Kind: llm.IntentCreatePlan}},
+		{"create plan with request", llm.Intent{Kind: llm.IntentCreatePlan, Request: "for 2 people, vegetarian on weekdays"}},
 		{"confirm plan", llm.Intent{Kind: llm.IntentConfirmPlan}},
 		{"unknown", llm.Intent{Kind: llm.IntentUnknown}},
 	}
@@ -115,6 +117,7 @@ func TestValidateIntent(t *testing.T) {
 		{"replace two nights", llm.Intent{Kind: llm.IntentReplaceDinner, Nights: []string{"2026-10-09", "2026-10-10"}, Request: "something vegetarian"}},
 		{"replace with a blank request", llm.Intent{Kind: llm.IntentReplaceDinner, Nights: []string{"2026-10-09"}, Request: " "}},
 		{"replace night in another format", llm.Intent{Kind: llm.IntentReplaceDinner, Nights: []string{"09/10/2026"}, Request: "pasta"}},
+		{"create plan with invalid night", llm.Intent{Kind: llm.IntentCreatePlan, Nights: []string{"next-week"}}},
 	}
 	for _, test := range invalid {
 		t.Run("rejects "+test.name, func(t *testing.T) {
