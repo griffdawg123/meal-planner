@@ -5,18 +5,22 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"strings"
 )
 
 //go:embed schema.sql
 var schema string
 
-// ApplySchema installs the embedded schema in database and applies idempotent column upgrades
+// ApplySchema installs the embedded schema in database and applies idempotent upgrades
 // for existing databases created by earlier versions of the schema.
 func ApplySchema(ctx context.Context, database *sql.DB) error {
 	if _, err := database.ExecContext(ctx, schema); err != nil {
 		return err
 	}
-	return ensureModelProviderColumn(ctx, database)
+	if err := ensureModelProviderColumn(ctx, database); err != nil {
+		return err
+	}
+	return ensureModelProviderOptionalAPIKeyRef(ctx, database)
 }
 
 func ensureModelProviderColumn(ctx context.Context, database *sql.DB) error {
@@ -58,4 +62,62 @@ func ensureModelProviderColumn(ctx context.Context, database *sql.DB) error {
 		CHECK (provider IN ('', 'openai', 'openrouter', 'anthropic', 'custom'))
 	`)
 	return err
+}
+
+func ensureModelProviderOptionalAPIKeyRef(ctx context.Context, database *sql.DB) error {
+	var tableSQL string
+	err := database.QueryRowContext(ctx, `
+		SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'model_provider'
+	`).Scan(&tableSQL)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(tableSQL, "provider = 'custom' AND api_key_ref = ''") {
+		return nil
+	}
+
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE model_provider_new (
+			household_id TEXT NOT NULL PRIMARY KEY
+			                  CHECK (household_id <> ''),
+			provider     TEXT NOT NULL
+			                  DEFAULT ''
+			                  CHECK (provider IN ('', 'openai', 'openrouter', 'anthropic', 'custom')),
+			base_url     TEXT NOT NULL
+			                  CHECK (base_url = trim(base_url) AND base_url <> ''),
+			model        TEXT NOT NULL
+			                  CHECK (model = trim(model) AND model <> ''),
+			api_key_ref  TEXT NOT NULL
+			                  DEFAULT '',
+			updated_at   TEXT NOT NULL
+			                  DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+			CHECK (
+				api_key_ref GLOB 'env:?*'
+				OR api_key_ref GLOB 'file:/?*'
+				OR (provider = 'custom' AND api_key_ref = '')
+			),
+
+			FOREIGN KEY (household_id)
+				REFERENCES household (id)
+				ON DELETE CASCADE
+		) WITHOUT ROWID;
+
+		INSERT INTO model_provider_new (household_id, provider, base_url, model, api_key_ref, updated_at)
+		SELECT household_id, provider, base_url, model, api_key_ref, updated_at
+		FROM model_provider;
+
+		DROP TABLE model_provider;
+		ALTER TABLE model_provider_new RENAME TO model_provider;
+	`); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }

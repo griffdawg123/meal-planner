@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ type HouseholdResponder struct {
 	planner         *household.Planner
 	recipes         *recipe.Service
 	resolveProvider ProviderResolver
+	providerConfigs *llm.ProviderConfigs
 
 	mu    sync.RWMutex
 	lists map[string]*shoppinglist.List
@@ -51,11 +53,13 @@ func NewHouseholdResponder(households *household.Service, planner *household.Pla
 // free-text messages.
 func (r *HouseholdResponder) WithProviderResolver(resolver ProviderResolver) *HouseholdResponder {
 	r.resolveProvider = resolver
+	r.providerConfigs = nil
 	return r
 }
 
 // WithProvider configures a single LLM provider for all households.
 func (r *HouseholdResponder) WithProvider(provider llm.Provider) *HouseholdResponder {
+	r.providerConfigs = nil
 	if provider == nil {
 		r.resolveProvider = nil
 		return r
@@ -68,6 +72,7 @@ func (r *HouseholdResponder) WithProvider(provider llm.Provider) *HouseholdRespo
 
 // WithProviderConfigs configures per-household provider resolution backed by configs.
 func (r *HouseholdResponder) WithProviderConfigs(configs *llm.ProviderConfigs) *HouseholdResponder {
+	r.providerConfigs = configs
 	if configs == nil {
 		r.resolveProvider = nil
 		return r
@@ -152,6 +157,19 @@ func normalizeCommand(message string) string {
 	return strings.TrimSpace(strings.TrimRight(collapsed, "?.!"))
 }
 
+func (r *HouseholdResponder) formatLLMFailureReply(ctx context.Context, householdID string, err error) string {
+	connErr := llm.ClassifyError(err)
+	log.Printf("web: llm fallback failed (household=%s category=%s): %v", householdID, connErr.Category, err)
+
+	reason := connErr.Error()
+	if r.providerConfigs != nil && connErr.Category == llm.ConnectionErrSecretUnavailable {
+		if _, source, lookupErr := r.providerConfigs.LookupForHousehold(ctx, householdID); lookupErr == nil && source == llm.ProviderSourceDeployment {
+			reason = "The deployment's API key secret is unavailable."
+		}
+	}
+	return fmt.Sprintf("Sorry, I couldn't process that right now (%s). %s", strings.TrimRight(reason, "."), helpText())
+}
+
 func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.Principal, message string) (string, bool) {
 	if r.resolveProvider == nil || message == "" {
 		return "", false
@@ -161,7 +179,7 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 		return "", false
 	}
 	if err != nil {
-		return "Sorry, I couldn't process that right now. " + helpText(), true
+		return r.formatLLMFailureReply(ctx, principal.HouseholdID, err), true
 	}
 
 	members, err := r.households.ListMembers(ctx, principal.HouseholdID)
@@ -185,7 +203,7 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 
 	intent, err := provider.ClassifyIntent(ctx, req)
 	if err != nil {
-		return "Sorry, I couldn't process that right now. " + helpText(), true
+		return r.formatLLMFailureReply(ctx, principal.HouseholdID, err), true
 	}
 
 	switch intent.Kind {

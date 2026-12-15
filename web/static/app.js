@@ -431,7 +431,7 @@
       providerFeedback.classList.add("error");
       return;
     }
-    if (!api_key_ref) {
+    if (!api_key_ref && provider !== "custom") {
       providerFeedback.textContent = "Please enter an API key reference.";
       providerFeedback.classList.add("error");
       return;
@@ -480,8 +480,9 @@
     const api_key_ref = providerApiKeyRefInput.value.trim();
 
     const hasKeyRef = api_key_ref.length > 0;
+    const isCustomForm = provider === "custom" && currentProviderSource !== "deployment" && (model || base_url);
     const payload =
-      hasKeyRef || (currentProviderSource === "none" && (model || base_url))
+      hasKeyRef || isCustomForm || (currentProviderSource === "none" && (model || base_url))
         ? { provider, base_url, model, api_key_ref }
         : {};
 

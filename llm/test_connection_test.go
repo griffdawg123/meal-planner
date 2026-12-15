@@ -294,3 +294,89 @@ func TestTestConnectionUnreachable(t *testing.T) {
 		t.Errorf("Category = %q, want %q (err=%v)", connErr.Category, ConnectionErrUnreachable, err)
 	}
 }
+
+func TestTestConnectionCustomProviderWithoutAPIKey(t *testing.T) {
+	var gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"chat","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer server.Close()
+
+	cfg := ProviderConfig{
+		Provider: "custom",
+		BaseURL:  server.URL + "/v1",
+		Model:    "chat",
+		APIKey:   "",
+	}
+
+	res, err := TestConnection(context.Background(), cfg, server.Client())
+	if err != nil {
+		t.Fatalf("TestConnection without API key: %v", err)
+	}
+	if gotAuth != "" {
+		t.Errorf("Authorization header = %q, want empty", gotAuth)
+	}
+	if res.Model != "chat" {
+		t.Errorf("Model = %q, want chat", res.Model)
+	}
+}
+
+func TestOpenAICompatibleProviderCustomWithoutAPIKey(t *testing.T) {
+	var gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"kind\":\"confirm_plan\"}"}}]}`))
+	}))
+	defer server.Close()
+
+	p, err := NewOpenAICompatibleProvider(ProviderConfig{
+		Provider: "custom",
+		BaseURL:  server.URL + "/v1",
+		Model:    "chat",
+		APIKey:   "",
+	}, server.Client())
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleProvider: %v", err)
+	}
+
+	intent, err := p.ClassifyIntent(context.Background(), IntentRequest{Message: "confirm"})
+	if err != nil {
+		t.Fatalf("ClassifyIntent: %v", err)
+	}
+	if gotAuth != "" {
+		t.Errorf("Authorization header = %q, want empty", gotAuth)
+	}
+	if intent.Kind != IntentConfirmPlan {
+		t.Errorf("intent.Kind = %q, want confirm_plan", intent.Kind)
+	}
+}
+
+func TestClassifyError(t *testing.T) {
+	t.Run("secret unavailable", func(t *testing.T) {
+		err := ClassifyError(ErrSecretUnavailable)
+		if err.Category != ConnectionErrSecretUnavailable {
+			t.Fatalf("Category = %q, want %q", err.Category, ConnectionErrSecretUnavailable)
+		}
+	})
+	t.Run("http 404 model not found", func(t *testing.T) {
+		err := ClassifyError(&providerStatusError{StatusCode: http.StatusNotFound, Detail: "model chat not found", Model: "chat"})
+		if err.Category != ConnectionErrModelNotFound {
+			t.Fatalf("Category = %q, want %q", err.Category, ConnectionErrModelNotFound)
+		}
+		if !strings.Contains(err.Error(), "chat") {
+			t.Fatalf("Message = %q, want model name", err.Error())
+		}
+	})
+	t.Run("unclassified error does not leak raw text", func(t *testing.T) {
+		err := ClassifyError(errors.New("raw secret sk-do-not-leak"))
+		if err.Category != ConnectionErrProviderError {
+			t.Fatalf("Category = %q, want %q", err.Category, ConnectionErrProviderError)
+		}
+		if strings.Contains(err.Error(), "sk-do-not-leak") {
+			t.Fatalf("ClassifyError leaked raw text: %q", err.Error())
+		}
+	})
+}
