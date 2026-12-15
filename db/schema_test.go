@@ -1190,3 +1190,108 @@ func TestModelProviderSchema(t *testing.T) {
 		}
 	})
 }
+
+func TestRecipeSchema(t *testing.T) {
+	t.Run("rejects a household that does not exist", func(t *testing.T) {
+		database := newTestDatabase(t)
+		_, err := database.Exec(`
+			INSERT INTO recipe (id, household_id, title, portions, source_type)
+			VALUES ('r1', 'no-such-household', 'Soup', 2, 'manual')
+		`)
+		if err == nil {
+			t.Fatal("accepted a recipe for a household that does not exist")
+		}
+	})
+
+	t.Run("enforces recipe and child table constraints", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+
+		badRecipes := []struct {
+			name  string
+			query string
+		}{
+			{"blank title", `INSERT INTO recipe (id, household_id, title, portions, source_type) VALUES ('r1', 'household-1', '', 2, 'manual')`},
+			{"zero portions", `INSERT INTO recipe (id, household_id, title, portions, source_type) VALUES ('r1', 'household-1', 'Soup', 0, 'manual')`},
+			{"unknown source_type", `INSERT INTO recipe (id, household_id, title, portions, source_type) VALUES ('r1', 'household-1', 'Soup', 2, 'scanned')`},
+			{"manual with source_url", `INSERT INTO recipe (id, household_id, title, portions, source_type, source_url) VALUES ('r1', 'household-1', 'Soup', 2, 'manual', 'https://example.com')`},
+			{"imported without source_url", `INSERT INTO recipe (id, household_id, title, portions, source_type) VALUES ('r1', 'household-1', 'Soup', 2, 'imported')`},
+			{"generated without model", `INSERT INTO recipe (id, household_id, title, portions, source_type, source_generated_at) VALUES ('r1', 'household-1', 'Soup', 2, 'generated', '2026-12-15T00:00:00Z')`},
+		}
+		for _, tc := range badRecipes {
+			if _, err := database.Exec(tc.query); err == nil {
+				t.Errorf("%s: expected error, got nil", tc.name)
+			}
+		}
+
+		if _, err := database.Exec(`
+			INSERT INTO recipe (id, household_id, title, portions, source_type)
+			VALUES ('r1', 'household-1', 'Soup', 2, 'manual')
+		`); err != nil {
+			t.Fatalf("insert valid recipe: %v", err)
+		}
+
+		badChildren := []struct {
+			name  string
+			query string
+		}{
+			{"ingredient zero quantity", `INSERT INTO recipe_ingredient (recipe_id, position, name, quantity) VALUES ('r1', 0, 'salt', 0)`},
+			{"ingredient blank name", `INSERT INTO recipe_ingredient (recipe_id, position, name, quantity) VALUES ('r1', 0, '', 1)`},
+			{"instruction blank step", `INSERT INTO recipe_instruction (recipe_id, position, step) VALUES ('r1', 0, '')`},
+			{"tag unknown kind", `INSERT INTO recipe_tag (recipe_id, kind, value) VALUES ('r1', 'other', 'vegan')`},
+			{"tag blank value", `INSERT INTO recipe_tag (recipe_id, kind, value) VALUES ('r1', 'satisfies', '')`},
+		}
+		for _, tc := range badChildren {
+			if _, err := database.Exec(tc.query); err == nil {
+				t.Errorf("%s: expected error, got nil", tc.name)
+			}
+		}
+	})
+
+	t.Run("deleting a household cascades to recipe and child tables", func(t *testing.T) {
+		database := newTestDatabase(t)
+		insertHousehold(t, database, "household-1", "member-1")
+		insertHousehold(t, database, "household-2", "member-2")
+
+		for _, pair := range [][2]string{{"r1", "household-1"}, {"r2", "household-2"}} {
+			if _, err := database.Exec(`
+				INSERT INTO recipe (id, household_id, title, portions, source_type)
+				VALUES (?, ?, 'Soup', 2, 'manual')
+			`, pair[0], pair[1]); err != nil {
+				t.Fatalf("insert recipe %s: %v", pair[0], err)
+			}
+			if _, err := database.Exec(`
+				INSERT INTO recipe_ingredient (recipe_id, position, name, quantity, unit)
+				VALUES (?, 0, 'carrot', 2, '')
+			`, pair[0]); err != nil {
+				t.Fatalf("insert ingredient %s: %v", pair[0], err)
+			}
+			if _, err := database.Exec(`
+				INSERT INTO recipe_instruction (recipe_id, position, step)
+				VALUES (?, 0, 'Boil carrots.')
+			`, pair[0]); err != nil {
+				t.Fatalf("insert instruction %s: %v", pair[0], err)
+			}
+			if _, err := database.Exec(`
+				INSERT INTO recipe_tag (recipe_id, kind, value)
+				VALUES (?, 'satisfies', 'vegetarian')
+			`, pair[0]); err != nil {
+				t.Fatalf("insert tag %s: %v", pair[0], err)
+			}
+		}
+
+		if _, err := database.Exec(`DELETE FROM household WHERE id = 'household-1'`); err != nil {
+			t.Fatalf("delete household-1: %v", err)
+		}
+
+		for _, table := range []string{"recipe", "recipe_ingredient", "recipe_instruction", "recipe_tag"} {
+			var remaining int
+			if err := database.QueryRow(`SELECT count(*) FROM ` + table).Scan(&remaining); err != nil {
+				t.Fatalf("count %s: %v", table, err)
+			}
+			if remaining != 1 {
+				t.Errorf("%s remaining rows: got %d, want 1", table, remaining)
+			}
+		}
+	})
+}

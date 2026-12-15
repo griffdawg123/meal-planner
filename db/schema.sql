@@ -332,4 +332,110 @@ CREATE TABLE IF NOT EXISTS model_provider (
         ON DELETE CASCADE
 ) WITHOUT ROWID;
 
+-- Household-scoped recipe book. Child tables store ordered ingredients,
+-- ordered cooking steps, and preference tags (satisfies/conflicts).
+CREATE TABLE IF NOT EXISTS recipe (
+    id                  TEXT PRIMARY KEY
+                             CHECK (id <> ''),
+    household_id        TEXT NOT NULL
+                             CHECK (household_id <> ''),
+    title               TEXT NOT NULL
+                             CHECK (title = trim(title) AND title <> ''),
+    description         TEXT NOT NULL
+                             DEFAULT '',
+    portions            INTEGER NOT NULL
+                             CHECK (typeof(portions) = 'integer' AND portions >= 1),
+    source_type         TEXT NOT NULL
+                             CHECK (source_type IN ('manual', 'imported', 'generated')),
+    source_url          TEXT NOT NULL
+                             DEFAULT '',
+    source_author       TEXT NOT NULL
+                             DEFAULT '',
+    source_model        TEXT NOT NULL
+                             DEFAULT '',
+    source_generated_at TEXT NOT NULL
+                             DEFAULT '',
+    created_at          TEXT NOT NULL
+                             DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at          TEXT NOT NULL
+                             DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    CHECK (
+        (
+            source_type = 'manual'
+            AND source_url = ''
+            AND source_author = ''
+            AND source_model = ''
+            AND source_generated_at = ''
+        )
+        OR (
+            source_type = 'imported'
+            AND source_url = trim(source_url)
+            AND source_url <> ''
+            AND source_model = ''
+            AND source_generated_at = ''
+        )
+        OR (
+            source_type = 'generated'
+            AND source_model = trim(source_model)
+            AND source_model <> ''
+            AND source_generated_at <> ''
+            AND source_url = ''
+            AND source_author = ''
+        )
+    ),
+    FOREIGN KEY (household_id)
+        REFERENCES household (id)
+        ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS recipe_household
+    ON recipe (household_id);
+
+CREATE TABLE IF NOT EXISTS recipe_ingredient (
+    recipe_id TEXT NOT NULL
+                   CHECK (recipe_id <> ''),
+    position  INTEGER NOT NULL
+                   CHECK (typeof(position) = 'integer' AND position >= 0),
+    name      TEXT NOT NULL
+                   CHECK (name = trim(name) AND name <> ''),
+    quantity  REAL NOT NULL
+                   CHECK (typeof(quantity) IN ('integer', 'real') AND quantity > 0),
+    unit      TEXT NOT NULL
+                   DEFAULT '',
+
+    PRIMARY KEY (recipe_id, position),
+    FOREIGN KEY (recipe_id)
+        REFERENCES recipe (id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS recipe_instruction (
+    recipe_id TEXT NOT NULL
+                   CHECK (recipe_id <> ''),
+    position  INTEGER NOT NULL
+                   CHECK (typeof(position) = 'integer' AND position >= 0),
+    step      TEXT NOT NULL
+                   CHECK (step = trim(step) AND step <> ''),
+
+    PRIMARY KEY (recipe_id, position),
+    FOREIGN KEY (recipe_id)
+        REFERENCES recipe (id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS recipe_tag (
+    recipe_id TEXT NOT NULL
+                   CHECK (recipe_id <> ''),
+    kind      TEXT NOT NULL
+                   CHECK (kind IN ('satisfies', 'conflicts')),
+    value     TEXT NOT NULL
+                   CHECK (value = trim(value) AND value <> ''),
+
+    PRIMARY KEY (recipe_id, kind, value),
+    FOREIGN KEY (recipe_id)
+        REFERENCES recipe (id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
 COMMIT;

@@ -1,7 +1,6 @@
-// Package recipe defines the household recipe book's data model: a stored recipe's ingredients,
-// portions, instructions, and the provenance of where it came from. Storage and retrieval are
-// implemented by a separate package; this package only describes a well-formed Recipe and checks
-// one with Validate.
+// Package recipe defines the household recipe book's data model and SQLite storage service:
+// a stored recipe's title, description, ingredients, portions, instructions, preference tags,
+// and provenance.
 package recipe
 
 import (
@@ -107,18 +106,25 @@ func (s Source) Validate() error {
 }
 
 // Recipe is a complete recipe stored in a household's recipe book: what to buy, how much, and how
-// to cook it, along with where it came from. ID and HouseholdID are assigned by the storage
-// package; Validate does not check them.
+// to cook it, along with where it came from. ID, HouseholdID, CreatedAt, and UpdatedAt are
+// assigned by Service; Validate does not check them.
 type Recipe struct {
 	ID          string
 	HouseholdID string
 	Title       string
+	Description string
 	// Portions is the number of servings the recipe makes.
 	Portions    int
 	Ingredients []Ingredient
 	// Instructions are the cooking steps, in order.
 	Instructions []string
-	Source       Source
+	// Satisfies lists preference values the recipe fulfills, such as a cuisine or "under 30 minutes".
+	Satisfies []string
+	// Conflicts lists preference values the recipe violates, such as an allergen it contains.
+	Conflicts []string
+	Source    Source
+	CreatedAt string
+	UpdatedAt string
 }
 
 // Validate reports whether the recipe is well formed, returning an error wrapping ErrInvalidInput
@@ -146,6 +152,16 @@ func (r Recipe) Validate() error {
 	for i, step := range r.Instructions {
 		if strings.TrimSpace(step) == "" {
 			return fmt.Errorf("%w: step %d is blank", ErrInvalidInput, i+1)
+		}
+	}
+	for i, tag := range r.Satisfies {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("%w: satisfies tag %d is blank", ErrInvalidInput, i+1)
+		}
+	}
+	for i, tag := range r.Conflicts {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("%w: conflicts tag %d is blank", ErrInvalidInput, i+1)
 		}
 	}
 	if err := r.Source.Validate(); err != nil {
