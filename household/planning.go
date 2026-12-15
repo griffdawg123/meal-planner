@@ -37,11 +37,14 @@ type Meal struct {
 // adverse preferences when it conflicts with none of them; the two are tallied separately. Owners
 // therefore share dinners roughly in proportion to their preferences' weights, including when one
 // member's preference is opposed by another's dislike. Recent is the household's previously
-// planned dinners, so balancing carries across separate planning runs. Ties go to the earlier
+// planned dinners, so balancing carries across separate planning runs. Within a single plan,
+// PlanDinners prefers eligible meals not yet chosen on an earlier night and only repeats a meal
+// once every eligible candidate for that night has already been used. Ties go to the earlier
 // candidate.
 func PlanDinners(nights []NightPreferences, candidates, recent []Meal) ([]Meal, error) {
 	history := append([]Meal(nil), recent...)
 	dinners := make([]Meal, 0, len(nights))
+	used := make(map[string]bool, len(nights))
 	for _, night := range nights {
 		wins := map[ledger]int{}
 		for _, dinner := range history {
@@ -52,7 +55,8 @@ func PlanDinners(nights []NightPreferences, candidates, recent []Meal) ([]Meal, 
 			}
 		}
 
-		best, bestScore, found := Meal{}, 0.0, false
+		bestUnused, bestUnusedScore, foundUnused := Meal{}, 0.0, false
+		bestAny, bestAnyScore, foundAny := Meal{}, 0.0, false
 		for _, meal := range candidates {
 			if Blocked(meal, night.HardConstraints) {
 				continue
@@ -68,17 +72,29 @@ func PlanDinners(nights []NightPreferences, candidates, recent []Meal) ([]Meal, 
 					score += weight
 				}
 			}
-			if !found || score > bestScore {
-				best, bestScore, found = meal, score, true
+			if !foundAny || score > bestAnyScore {
+				bestAny, bestAnyScore, foundAny = meal, score, true
+			}
+			if !used[mealKey(meal)] && (!foundUnused || score > bestUnusedScore) {
+				bestUnused, bestUnusedScore, foundUnused = meal, score, true
 			}
 		}
-		if !found {
+		if !foundAny {
 			return nil, fmt.Errorf("%w on %s", ErrNoSuitableMeal, night.Night)
+		}
+		best := bestAny
+		if foundUnused {
+			best = bestUnused
 		}
 		dinners = append(dinners, best)
 		history = append(history, best)
+		used[mealKey(best)] = true
 	}
 	return dinners, nil
+}
+
+func mealKey(meal Meal) string {
+	return strings.ToLower(strings.TrimSpace(meal.Title))
 }
 
 // ledger identifies an owner's favorable or adverse preferences, whose wins are tallied separately.

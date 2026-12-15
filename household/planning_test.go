@@ -316,6 +316,70 @@ func TestPlanDinners(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("picks 7 distinct meals across a 7-night plan when at least 7 eligible candidates exist", func(t *testing.T) {
+		service := household.NewService(newTestDatabase(t))
+		created, _ := newHouseholdWithMember(t, service)
+		addPreference(t, service, created.ID, "", sql.NullInt16{Int16: 5, Valid: true}, "Italian", household.Cuisine, household.Soft)
+		nights := weekPreferences(t, service, created.ID,
+			"2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08",
+			"2026-10-09", "2026-10-10", "2026-10-11",
+		)
+		candidates := []household.Meal{
+			{Title: "Roasted Chickpea & Veggie Bowls"},
+			{Title: "Lemon Herb Baked Salmon"},
+			{Title: "Black Bean & Corn Tacos"},
+			{Title: "Garlic Ginger Tofu Stir-Fry"},
+			{Title: "Mediterranean Lentil Soup"},
+			{Title: "Tomato Basil Pasta", Satisfies: []string{"Italian"}},
+			{Title: "Sweet Potato & Spinach Curry"},
+			{Title: "Mushroom Risotto", Satisfies: []string{"Italian"}},
+		}
+
+		got := planDinners(t, nights, candidates, nil)
+
+		seen := make(map[string]bool, len(got))
+		for _, meal := range got {
+			if seen[meal.Title] {
+				t.Fatalf("expected 7 distinct meals, got duplicate %q in %v", meal.Title, titles(got))
+			}
+			seen[meal.Title] = true
+		}
+		if got[0].Title != "Tomato Basil Pasta" || got[1].Title != "Mushroom Risotto" {
+			t.Errorf("first two nights should pick highest-scoring unused Italian meals, got %v", titles(got[:2]))
+		}
+	})
+
+	t.Run("repeats eligible meals only after exhausting distinct eligible meals", func(t *testing.T) {
+		service := household.NewService(newTestDatabase(t))
+		created, member := newHouseholdWithMember(t, service)
+		addPreference(t, service, created.ID, member.ID, sql.NullInt16{}, "peanuts", household.Allergy, household.Hard)
+		nights := weekPreferences(t, service, created.ID,
+			"2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08",
+			"2026-10-09", "2026-10-10", "2026-10-11",
+		)
+		candidates := []household.Meal{
+			padThai, // blocked by hard peanut allergy
+			greenCurry,
+			lasagne,
+			risotto,
+		}
+
+		got := planDinners(t, nights, candidates, nil)
+
+		for _, meal := range got {
+			if meal.Title == padThai.Title {
+				t.Fatalf("planned blocked meal %q in %v", padThai.Title, titles(got))
+			}
+		}
+		firstThree := make(map[string]bool, 3)
+		for _, meal := range got[:3] {
+			firstThree[meal.Title] = true
+		}
+		if len(firstThree) != 3 {
+			t.Fatalf("expected first 3 nights to exhaust all 3 distinct eligible meals, got %v", titles(got))
+		}
+	})
 }
 
 func weekPreferences(t *testing.T, service *household.Service, householdID string, nights ...string) []household.NightPreferences {
