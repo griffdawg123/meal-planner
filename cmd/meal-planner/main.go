@@ -119,10 +119,13 @@ func loadMagicLinkSender() (web.MagicLinkSender, error) {
 
 func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.Server, error) {
 	var deployment *llm.ProviderConfig
-	if cfg, err := llm.ProviderConfigFromEnv(); err == nil {
-		deployment = &cfg
-	} else if !errors.Is(err, llm.ErrProviderNotConfigured) {
+	cfg, err := llm.ProviderConfigFromEnv()
+	if errors.Is(err, llm.ErrProviderNotConfigured) {
+		log.Printf("no deployment LLM provider configured: %v", err)
+	} else if err != nil {
 		return nil, fmt.Errorf("load model provider config: %w", err)
+	} else {
+		deployment = &cfg
 	}
 
 	authentication := auth.NewService(database)
@@ -132,7 +135,8 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.S
 	events := &household.DraftPlanEvents{}
 	planner := household.NewPlanner(households, events)
 
-	responder := web.NewHouseholdResponder(households, planner, recipes)
+	responder := web.NewHouseholdResponder(households, planner, recipes).
+		WithProviderConfigs(providerConfigs)
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
