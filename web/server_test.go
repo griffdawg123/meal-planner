@@ -1,15 +1,18 @@
 package web_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
@@ -1358,4 +1361,156 @@ func TestProviderTestEndpoint(t *testing.T) {
 			t.Fatalf("deployment secret_unavailable leaked api_key_ref: %s", rec.Body.String())
 		}
 	})
+}
+
+type sseEvent struct {
+	name string
+	data string
+}
+
+// readSSEEvent reads one Server-Sent Event, skipping comment lines.
+func readSSEEvent(t *testing.T, r *bufio.Reader) sseEvent {
+	t.Helper()
+	var ev sseEvent
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read event stream: %v (partial event %+v)", err, ev)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		switch {
+		case line == "":
+			if ev.name != "" || ev.data != "" {
+				return ev
+			}
+		case strings.HasPrefix(line, ":"):
+		case strings.HasPrefix(line, "event: "):
+			ev.name = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			ev.data += strings.TrimPrefix(line, "data: ")
+		}
+	}
+}
+
+func TestChatStreamsProgressToEventStreamClients(t *testing.T) {
+	release := make(chan struct{})
+	env := newTestEnv(t, web.ChatResponderFunc(func(ctx context.Context, _ auth.Principal, msg string) (string, error) {
+		llm.ReportProgress(ctx, 1)
+		llm.ReportProgress(ctx, 2)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		if msg == "fail" {
+			return "", errors.New("model provider is down")
+		}
+		return "Reply: " + msg, nil
+	}))
+	hhID, memberID := env.createLinkedMember(t, "Household A", "Alice", "alice@example.com")
+	cookie := env.signIn(t, "alice@example.com")
+	ts := httptest.NewServer(env.server)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	post := func(t *testing.T, message, accept string) *http.Response {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"message": message})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/chat", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		req.AddCookie(cookie)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/chat: %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	t.Run("progress arrives before the reply", func(t *testing.T) {
+		resp := post(t, "Plan tacos", "text/event-stream")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+			t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+		}
+		r := bufio.NewReader(resp.Body)
+		// The responder is still blocked here, so these events prove the server flushes as it goes.
+		for _, want := range []string{`{"tokens":1}`, `{"tokens":2}`} {
+			if ev := readSSEEvent(t, r); ev.name != "progress" || ev.data != want {
+				t.Fatalf("event = %+v, want progress %s", ev, want)
+			}
+		}
+		close(release)
+
+		ev := readSSEEvent(t, r)
+		if ev.name != "reply" {
+			t.Fatalf("event = %+v, want reply", ev)
+		}
+		var got struct {
+			Message web.Message `json:"message"`
+			Reply   web.Message `json:"reply"`
+		}
+		if err := json.Unmarshal([]byte(ev.data), &got); err != nil {
+			t.Fatalf("decode reply event: %v", err)
+		}
+		if got.Message.Role != "user" || got.Message.Content != "Plan tacos" || got.Message.MemberID != memberID || got.Message.HouseholdID != hhID {
+			t.Errorf("message = %+v", got.Message)
+		}
+		if got.Reply.Role != "assistant" || got.Reply.Content != "Reply: Plan tacos" {
+			t.Errorf("reply = %+v", got.Reply)
+		}
+	})
+
+	t.Run("a failed reply ends with an error event and stores nothing", func(t *testing.T) {
+		r := bufio.NewReader(post(t, "fail", "text/event-stream").Body)
+		readSSEEvent(t, r)
+		readSSEEvent(t, r)
+		if ev := readSSEEvent(t, r); ev.name != "error" || ev.data != `{"error":"could not generate reply"}` {
+			t.Fatalf("event = %+v, want error could not generate reply", ev)
+		}
+	})
+
+	t.Run("JSON clients still get one JSON response", func(t *testing.T) {
+		resp := post(t, "Plan soup", "")
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("Content-Type = %q, want application/json", ct)
+		}
+		var got struct {
+			Reply web.Message `json:"reply"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("decode JSON reply: %v", err)
+		}
+		if got.Reply.Content != "Reply: Plan soup" {
+			t.Errorf("reply = %+v, want Reply: Plan soup", got.Reply)
+		}
+	})
+
+	t.Run("validation errors stay plain JSON", func(t *testing.T) {
+		resp := post(t, "   ", "text/event-stream")
+		if resp.StatusCode != http.StatusBadRequest || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+			t.Fatalf("status = %d, Content-Type = %q; want 400 JSON", resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+	})
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/messages", nil)
+	listReq.AddCookie(cookie)
+	listRec := httptest.NewRecorder()
+	env.server.ServeHTTP(listRec, listReq)
+	var list struct {
+		Messages []web.Message `json:"messages"`
+	}
+	if err := json.NewDecoder(listRec.Body).Decode(&list); err != nil {
+		t.Fatalf("decode messages: %v", err)
+	}
+	// Two successful exchanges, streamed and JSON; the failed one stores nothing.
+	if len(list.Messages) != 4 {
+		t.Fatalf("stored %d messages, want 4: %+v", len(list.Messages), list.Messages)
+	}
 }

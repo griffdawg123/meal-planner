@@ -268,23 +268,37 @@
 
     chatInput.disabled = true;
     chatSubmit.disabled = true;
+    const pending = showPending();
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream, application/json",
+        },
         body: JSON.stringify({ message: text }),
       });
       if (res.status === 401) {
         showSignIn();
         return;
       }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setChatError(data.error || "Could not send message. Please try again.");
+      const contentType = res.headers.get("Content-Type") || "";
+      let data;
+      if (res.ok && contentType.startsWith("text/event-stream") && res.body) {
+        data = await readChatStream(res.body, (tokens) => updatePending(pending, tokens));
+      } else {
+        data = await res.json().catch(() => ({}));
+        if (!res.ok && !data.error) {
+          data.error = "Could not send message. Please try again.";
+        }
+      }
+      if (data.error) {
+        setChatError(data.error);
         return;
       }
       chatInput.value = "";
+      pending.remove();
       if (data.message) {
         appendMessage(data.message);
       }
@@ -294,11 +308,73 @@
     } catch {
       setChatError("Network error. Please try again.");
     } finally {
+      pending.remove();
       chatInput.disabled = false;
       chatSubmit.disabled = false;
       chatInput.focus();
     }
   });
+
+  // showPending adds a "Thinking…" bubble that stays until the reply or an error arrives.
+  function showPending() {
+    emptyState.classList.add("hidden");
+    const el = document.createElement("div");
+    el.className = "message assistant pending";
+    el.setAttribute("role", "status");
+    el.textContent = "Thinking…";
+    messageList.appendChild(el);
+    messageList.scrollTop = messageList.scrollHeight;
+    return el;
+  }
+
+  function updatePending(el, tokens) {
+    el.textContent = "Thinking… (" + tokens + (tokens === 1 ? " token)" : " tokens)");
+  }
+
+  // readChatStream reads the Server-Sent Events POST /api/chat sends to a client that accepts
+  // text/event-stream. It calls onProgress for each progress event and resolves with the reply
+  // event's body, or with { error } from an error event or a stream that ends without a reply.
+  async function readChatStream(body, onProgress) {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const raw = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        let name = "message";
+        let data = "";
+        raw.split("\n").forEach((line) => {
+          if (line.startsWith("event:")) {
+            name = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            data += line.slice(5).trim();
+          }
+        });
+        let payload;
+        try {
+          payload = JSON.parse(data);
+        } catch {
+          continue;
+        }
+        if (name === "progress" && typeof payload.tokens === "number") {
+          onProgress(payload.tokens);
+        } else if (name === "reply") {
+          reader.cancel().catch(() => {});
+          return payload;
+        } else if (name === "error") {
+          reader.cancel().catch(() => {});
+          return { error: payload.error || "Could not send message. Please try again." };
+        }
+      }
+      if (done) {
+        return { error: "The reply was interrupted. Please try again." };
+      }
+    }
+  }
 
   tabSignin.addEventListener("click", () => setAuthTab("signin"));
   tabRegister.addEventListener("click", () => setAuthTab("register"));

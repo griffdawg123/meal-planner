@@ -1,19 +1,28 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
+	"time"
 )
 
 const (
 	maxResponseBodyBytes = 1 << 20 // 1 MiB
-	maxErrorDetailBytes  = 512
+	// maxStreamBodyBytes caps a streamed reply, whose event framing takes far more room than its
+	// content.
+	maxStreamBodyBytes = 16 << 20 // 16 MiB
+	// callDeadlineFactor times the configured timeout bounds a whole model call, which the
+	// timeout itself bounds only between reads.
+	callDeadlineFactor  = 4
+	maxErrorDetailBytes = 512
 	// intentMaxTokens caps an intent classification reply. The JSON answer needs well under 100
 	// tokens, so a model that reaches the cap is thinking aloud rather than answering.
 	intentMaxTokens = 400
@@ -36,14 +45,17 @@ type OpenAICompatibleProvider struct {
 var _ Provider = (*OpenAICompatibleProvider)(nil)
 
 // NewOpenAICompatibleProvider creates a Provider backed by an OpenAI-compatible Chat Completions
-// endpoint described by config. If httpClient is nil, a client with config.Timeout() is used. The API key is resolved from config.APIKey on each request rather than stored on the
-// provider, so secret rotation takes effect without restarting.
+// endpoint described by config. If httpClient is nil, a default client is used. Each call streams
+// the reply and fails when the provider sends nothing for config.Timeout(), so a slow model that
+// keeps sending tokens is not cut off, or when the call runs past four times config.Timeout(). The API key is resolved from config.APIKey on each
+// request rather than stored on the provider, so secret rotation takes effect without restarting.
 func NewOpenAICompatibleProvider(config ProviderConfig, httpClient *http.Client) (*OpenAICompatibleProvider, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: config.Timeout()}
+		// No whole-request timeout: chatCompletion applies config.Timeout() between reads instead.
+		httpClient = &http.Client{}
 	}
 	return &OpenAICompatibleProvider{
 		config:      config,
@@ -126,6 +138,7 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 			{Role: "user", Content: userPrompt},
 		},
 		ResponseFormat: &responseFormat{Type: "json_object"},
+		Stream:         true,
 	}
 	if sendsThinkingHints(p.config) {
 		// Every call here expects a short JSON answer, and a Qwen3 model that thinks first can spend
@@ -140,54 +153,164 @@ func (p *OpenAICompatibleProvider) chatCompletion(ctx context.Context, systemPro
 		return "", fmt.Errorf("marshal chat completion request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpointURL, bytes.NewReader(body))
+	// The timeout applies between reads rather than to the whole call, so a slow model that keeps
+	// streaming tokens is not cut off, while one that stops sending anything is (#392). A generous
+	// overall deadline still stops a model that streams without end, such as one repeating itself.
+	callCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := time.AfterFunc(p.config.Timeout(), func() { cancel(errIdleTimeout) })
+	defer idle.Stop()
+	overall := time.AfterFunc(callDeadlineFactor*p.config.Timeout(), func() { cancel(errCallDeadline) })
+	defer overall.Stop()
+
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, p.endpointURL, bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("build chat completion request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "text/event-stream, application/json")
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("call model provider: %w", redactError(err, apiKey))
+		return "", fmt.Errorf("call model provider: %w", redactError(timeoutCause(callCtx, err), apiKey))
 	}
 	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
-	if err != nil {
-		return "", fmt.Errorf("read model provider response: %w", redactError(err, apiKey))
-	}
-	if len(raw) > maxResponseBodyBytes {
-		return "", fmt.Errorf("model provider response exceeds %d bytes", maxResponseBodyBytes)
-	}
+	idle.Reset(p.config.Timeout())
+	respBody := &idleResetReader{r: resp.Body, timer: idle, timeout: p.config.Timeout()}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		detail := formatProviderErrorDetail(raw, apiKey)
+		raw, err := io.ReadAll(io.LimitReader(respBody, maxResponseBodyBytes))
+		if err != nil {
+			return "", fmt.Errorf("read model provider response: %w", redactError(timeoutCause(callCtx, err), apiKey))
+		}
 		return "", &providerStatusError{
 			StatusCode: resp.StatusCode,
-			Detail:     detail,
+			Detail:     formatProviderErrorDetail(raw, apiKey),
 			Model:      p.config.Model,
 		}
 	}
 
-	var completion chatCompletionResponse
-	if err := json.Unmarshal(raw, &completion); err != nil {
-		return "", fmt.Errorf("decode model provider response: %w", err)
+	var content, finishReason string
+	if mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mediaType == "text/event-stream" {
+		content, finishReason, err = readChatCompletionStream(ctx, respBody, apiKey)
+	} else {
+		content, finishReason, err = readChatCompletion(respBody)
 	}
-	if len(completion.Choices) == 0 {
-		return "", fmt.Errorf("model provider response contained no choices")
+	if err != nil {
+		return "", redactError(timeoutCause(callCtx, err), apiKey)
 	}
-	if completion.Choices[0].FinishReason == "length" {
+	if finishReason == "length" {
 		return "", fmt.Errorf("%w: reached the token limit", ErrResponseTruncated)
 	}
-	content := strings.TrimSpace(completion.Choices[0].Message.Content)
+	content = strings.TrimSpace(content)
 	if content == "" {
 		return "", fmt.Errorf("model provider response contained empty message content")
 	}
 	return content, nil
+}
+
+// readChatCompletion reads a whole, unstreamed Chat Completions reply, which servers that ignore
+// stream: true send.
+func readChatCompletion(body io.Reader) (content, finishReason string, err error) {
+	raw, err := io.ReadAll(io.LimitReader(body, maxResponseBodyBytes+1))
+	if err != nil {
+		return "", "", fmt.Errorf("read model provider response: %w", err)
+	}
+	if len(raw) > maxResponseBodyBytes {
+		return "", "", fmt.Errorf("model provider response exceeds %d bytes", maxResponseBodyBytes)
+	}
+	var completion chatCompletionResponse
+	if err := json.Unmarshal(raw, &completion); err != nil {
+		return "", "", fmt.Errorf("decode model provider response: %w", err)
+	}
+	if len(completion.Choices) == 0 {
+		return "", "", fmt.Errorf("model provider response contained no choices")
+	}
+	return completion.Choices[0].Message.Content, completion.Choices[0].FinishReason, nil
+}
+
+// readChatCompletionStream reads a streamed Chat Completions reply: Server-Sent Events whose data
+// lines each hold a chunk with a delta of the reply, ending with [DONE]. It joins the content
+// deltas of the first choice and reports progress to ctx for every chunk that carries content or
+// reasoning. Reasoning is counted but left out of the answer.
+func readChatCompletionStream(ctx context.Context, body io.Reader, apiKey string) (content, finishReason string, err error) {
+	scanner := bufio.NewScanner(io.LimitReader(body, maxStreamBodyBytes))
+	scanner.Buffer(make([]byte, 0, 64*1024), maxResponseBodyBytes)
+	var answer strings.Builder
+	chunks := 0
+	for scanner.Scan() {
+		data, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok {
+			continue // a blank line, comment, or other SSE field
+		}
+		data = strings.TrimSpace(data)
+		if data == "[DONE]" {
+			break
+		}
+		var chunk chatCompletionChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return "", "", fmt.Errorf("decode model provider stream: %w", err)
+		}
+		if chunk.Error != nil {
+			detail := formatProviderErrorDetail([]byte(chunk.Error.Message), apiKey)
+			return "", "", fmt.Errorf("model provider stream failed: %s", detail)
+		}
+		if len(chunk.Choices) == 0 {
+			continue // such as a final usage chunk
+		}
+		choice := chunk.Choices[0]
+		if choice.FinishReason != "" {
+			finishReason = choice.FinishReason
+		}
+		if choice.Delta.Content == "" && choice.Delta.ReasoningContent == "" {
+			continue
+		}
+		answer.WriteString(choice.Delta.Content)
+		if answer.Len() > maxResponseBodyBytes {
+			return "", "", fmt.Errorf("model provider response exceeds %d bytes", maxResponseBodyBytes)
+		}
+		chunks++
+		ReportProgress(ctx, chunks)
+	}
+	if err := scanner.Err(); err != nil {
+		return "", "", fmt.Errorf("read model provider stream: %w", err)
+	}
+	return answer.String(), finishReason, nil
+}
+
+// errIdleTimeout is the cause a model call is cancelled with when the provider sends nothing for
+// the configured timeout. It wraps context.DeadlineExceeded so ClassifyError reports a timeout.
+var errIdleTimeout = fmt.Errorf("model provider sent nothing for the configured timeout: %w", context.DeadlineExceeded)
+
+// errCallDeadline is the cause a model call is cancelled with when it runs past
+// callDeadlineFactor times the configured timeout, however steadily the provider streams.
+var errCallDeadline = fmt.Errorf("model call ran past its overall deadline: %w", context.DeadlineExceeded)
+
+// timeoutCause returns errIdleTimeout or errCallDeadline in place of err when the call was
+// cancelled for one of them, since the HTTP client reports that only as a cancellation.
+func timeoutCause(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); errors.Is(cause, errIdleTimeout) || errors.Is(cause, errCallDeadline) {
+		return fmt.Errorf("%w (%v)", cause, err)
+	}
+	return err
+}
+
+// idleResetReader restarts timer for timeout each time a read returns data.
+type idleResetReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (r *idleResetReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.timeout)
+	}
+	return n, err
 }
 
 func redactError(err error, secret string) error {
@@ -282,6 +405,7 @@ type chatCompletionRequest struct {
 	Messages       []chatMessage   `json:"messages"`
 	MaxTokens      int             `json:"max_tokens,omitempty"`
 	ResponseFormat *responseFormat `json:"response_format,omitempty"`
+	Stream         bool            `json:"stream,omitempty"`
 	// ChatTemplateKwargs is passed to the model's chat template by llama-server and vLLM.
 	ChatTemplateKwargs *chatTemplateKwargs `json:"chat_template_kwargs,omitempty"`
 }
@@ -305,6 +429,21 @@ type chatCompletionResponse struct {
 		Message      chatMessage `json:"message"`
 		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
+}
+
+// chatCompletionChunk is one event of a streamed reply. Error is set instead when the provider
+// fails partway through.
+type chatCompletionChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 type providerErrorEnvelope struct {

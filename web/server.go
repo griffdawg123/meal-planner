@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -478,12 +479,40 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if stream, ok := newChatEventStream(w, r); ok {
+		ctx := llm.WithProgress(r.Context(), stream.progress)
+		replyText, err := s.responder.Respond(ctx, principal, content)
+		if err != nil {
+			stream.send("error", map[string]string{"error": "could not generate reply"})
+			return
+		}
+		body, err := s.storeExchange(r.Context(), principal, content, replyText)
+		if err != nil {
+			log.Printf("web: store chat messages: %v", err)
+			stream.send("error", map[string]string{"error": "could not save chat message"})
+			return
+		}
+		stream.send("reply", body)
+		return
+	}
+
 	replyText, err := s.responder.Respond(r.Context(), principal, content)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "could not generate reply")
 		return
 	}
+	body, err := s.storeExchange(r.Context(), principal, content, replyText)
+	if err != nil {
+		log.Printf("web: store chat messages: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "could not save chat message")
+		return
+	}
+	writeJSON(w, http.StatusOK, body)
+}
 
+// storeExchange saves a user message and its assistant reply to the principal's household thread
+// and returns the /api/chat response body for them.
+func (s *Server) storeExchange(ctx context.Context, principal auth.Principal, content, replyText string) (map[string]any, error) {
 	now := time.Now().UTC()
 	userMsg := Message{
 		ID:          uuid.NewString(),
@@ -501,16 +530,55 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:   time.Now().UTC(),
 	}
 
-	if err := s.storeMessages(r.Context(), userMsg, assistantMsg); err != nil {
-		log.Printf("web: store chat messages: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "could not save chat message")
-		return
+	if err := s.storeMessages(ctx, userMsg, assistantMsg); err != nil {
+		return nil, err
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"message": userMsg,
 		"reply":   assistantMsg,
-	})
+	}, nil
+}
+
+// chatEventStream sends a POST /api/chat reply as Server-Sent Events to a client that asked for
+// text/event-stream: "progress" events with {"tokens": n} while the model streams its reply, then
+// one "reply" event with the same body a JSON client gets, or one "error" event.
+type chatEventStream struct {
+	mu      sync.Mutex
+	w       http.ResponseWriter
+	flusher http.Flusher
+}
+
+// newChatEventStream starts an event stream on w when r accepts text/event-stream and w can
+// flush. Otherwise it reports false and the caller answers with JSON.
+func newChatEventStream(w http.ResponseWriter, r *http.Request) (*chatEventStream, bool) {
+	if !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		return nil, false
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return nil, false
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	return &chatEventStream{w: w, flusher: flusher}, true
+}
+
+func (e *chatEventStream) progress(tokens int) {
+	e.send("progress", map[string]int{"tokens": tokens})
+}
+
+func (e *chatEventStream) send(event string, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, _ = fmt.Fprintf(e.w, "event: %s\ndata: %s\n\n", event, data)
+	e.flusher.Flush()
 }
 
 func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
