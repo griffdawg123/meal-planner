@@ -645,3 +645,36 @@ func TestPruneStatementsUseIndexes(t *testing.T) {
 		}
 	}
 }
+
+func TestRevokeSession(t *testing.T) {
+	database := newTestDatabase(t)
+	insertHousehold(t, database, "household-revoke", "member-revoke")
+	service := auth.NewService(database)
+	ctx := context.Background()
+
+	if err := service.LinkEmail(ctx, "household-revoke", "member-revoke", "sam@example.com"); err != nil {
+		t.Fatalf("link email: %v", err)
+	}
+	token, err := service.RequestMagicLink(ctx, "sam@example.com")
+	if err != nil {
+		t.Fatalf("request magic link: %v", err)
+	}
+	session, err := service.VerifyMagicLink(ctx, token)
+	if err != nil {
+		t.Fatalf("verify magic link: %v", err)
+	}
+
+	if err := service.RevokeSession(ctx, session.Token); err != nil {
+		t.Fatalf("revoke session: %v", err)
+	}
+	if _, err := service.ResolveSession(ctx, session.Token); !errors.Is(err, auth.ErrInvalidSession) {
+		t.Fatalf("resolve revoked session err = %v, want ErrInvalidSession", err)
+	}
+	// Revoking again or revoking an empty token is a no-op.
+	if err := service.RevokeSession(ctx, session.Token); err != nil {
+		t.Fatalf("second revoke session: %v", err)
+	}
+	if err := service.RevokeSession(ctx, ""); err != nil {
+		t.Fatalf("empty revoke session: %v", err)
+	}
+}
