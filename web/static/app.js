@@ -3,20 +3,67 @@
 
   const signinView = document.getElementById("signin-view");
   const chatView = document.getElementById("chat-view");
+  const tabSignin = document.getElementById("tab-signin");
+  const tabRegister = document.getElementById("tab-register");
   const signinForm = document.getElementById("signin-form");
   const emailInput = document.getElementById("email-input");
   const signinSubmit = document.getElementById("signin-submit");
   const signinFeedback = document.getElementById("signin-feedback");
+  const registerForm = document.getElementById("register-form");
+  const registerHouseholdInput = document.getElementById("register-household-name");
+  const registerMemberInput = document.getElementById("register-member-name");
+  const registerEmailInput = document.getElementById("register-email");
+  const registerTimezoneInput = document.getElementById("register-timezone");
+  const registerSubmit = document.getElementById("register-submit");
+  const registerFeedback = document.getElementById("register-feedback");
   const messageList = document.getElementById("message-list");
   const emptyState = document.getElementById("empty-state");
   const chatForm = document.getElementById("chat-form");
   const chatInput = document.getElementById("chat-input");
   const chatSubmit = document.getElementById("chat-submit");
+  const membersBtn = document.getElementById("members-btn");
+  const membersPanel = document.getElementById("members-panel");
+  const membersList = document.getElementById("members-list");
+  const inviteForm = document.getElementById("invite-form");
+  const inviteNameInput = document.getElementById("invite-name");
+  const inviteEmailInput = document.getElementById("invite-email");
+  const inviteSubmit = document.getElementById("invite-submit");
+  const inviteFeedback = document.getElementById("invite-feedback");
   const logoutBtn = document.getElementById("logout-btn");
+
+  function detectTimezone() {
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      return tz && tz.trim() ? tz.trim() : "UTC";
+    } catch {
+      return "UTC";
+    }
+  }
+
+  function setAuthTab(mode) {
+    const isRegister = mode === "register";
+    tabSignin.classList.toggle("active", !isRegister);
+    tabSignin.setAttribute("aria-selected", String(!isRegister));
+    tabRegister.classList.toggle("active", isRegister);
+    tabRegister.setAttribute("aria-selected", String(isRegister));
+    signinForm.classList.toggle("hidden", isRegister);
+    registerForm.classList.toggle("hidden", !isRegister);
+    if (isRegister && !registerTimezoneInput.value.trim()) {
+      registerTimezoneInput.value = detectTimezone();
+    }
+  }
+
+  function closeMembersPanel() {
+    membersPanel.classList.add("hidden");
+    membersBtn.setAttribute("aria-expanded", "false");
+    inviteFeedback.textContent = "";
+    inviteFeedback.className = "feedback";
+  }
 
   function showSignIn() {
     chatView.classList.add("hidden");
     signinView.classList.remove("hidden");
+    closeMembersPanel();
     clearMessages();
   }
 
@@ -143,6 +190,160 @@
     }
   });
 
+  tabSignin.addEventListener("click", () => setAuthTab("signin"));
+  tabRegister.addEventListener("click", () => setAuthTab("register"));
+
+  registerForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    registerFeedback.textContent = "";
+    registerFeedback.className = "feedback";
+
+    const householdName = registerHouseholdInput.value.trim();
+    const memberName = registerMemberInput.value.trim();
+    const email = registerEmailInput.value.trim();
+    const timezone = registerTimezoneInput.value.trim() || detectTimezone();
+
+    if (!householdName) {
+      registerFeedback.textContent = "Please enter a household name.";
+      registerFeedback.classList.add("error");
+      return;
+    }
+    if (!memberName) {
+      registerFeedback.textContent = "Please enter your name.";
+      registerFeedback.classList.add("error");
+      return;
+    }
+    if (!email) {
+      registerFeedback.textContent = "Please enter your email address.";
+      registerFeedback.classList.add("error");
+      return;
+    }
+
+    registerSubmit.disabled = true;
+    try {
+      const res = await fetch("/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          household_name: householdName,
+          member_name: memberName,
+          email,
+          timezone,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        registerFeedback.textContent = data.error || "Could not create household.";
+        registerFeedback.classList.add("error");
+      } else {
+        registerFeedback.textContent =
+          data.message || "If your details are valid, a sign-in link has been sent.";
+        registerFeedback.classList.add("success");
+        registerHouseholdInput.value = "";
+        registerMemberInput.value = "";
+        registerEmailInput.value = "";
+      }
+    } catch {
+      registerFeedback.textContent = "Network error. Please try again.";
+      registerFeedback.classList.add("error");
+    } finally {
+      registerSubmit.disabled = false;
+    }
+  });
+
+  function renderMembers(members) {
+    membersList.innerHTML = "";
+    if (!Array.isArray(members) || members.length === 0) {
+      const li = document.createElement("li");
+      li.className = "member-item muted";
+      li.textContent = "No members found.";
+      membersList.appendChild(li);
+      return;
+    }
+    members.forEach((m) => {
+      const li = document.createElement("li");
+      li.className = "member-item";
+      li.textContent = m.name;
+      membersList.appendChild(li);
+    });
+  }
+
+  async function loadMembers() {
+    try {
+      const res = await fetch("/api/members", { credentials: "same-origin" });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      if (!res.ok) {
+        return;
+      }
+      const data = await res.json();
+      renderMembers(data.members || []);
+    } catch {
+      // Ignore transient network errors when refreshing member list.
+    }
+  }
+
+  membersBtn.addEventListener("click", () => {
+    const opening = membersPanel.classList.contains("hidden");
+    membersPanel.classList.toggle("hidden", !opening);
+    membersBtn.setAttribute("aria-expanded", String(opening));
+    if (opening) {
+      loadMembers();
+    }
+  });
+
+  inviteForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    inviteFeedback.textContent = "";
+    inviteFeedback.className = "feedback";
+
+    const name = inviteNameInput.value.trim();
+    const email = inviteEmailInput.value.trim();
+    if (!name) {
+      inviteFeedback.textContent = "Please enter the member's name.";
+      inviteFeedback.classList.add("error");
+      return;
+    }
+    if (!email) {
+      inviteFeedback.textContent = "Please enter the member's email address.";
+      inviteFeedback.classList.add("error");
+      return;
+    }
+
+    inviteSubmit.disabled = true;
+    try {
+      const res = await fetch("/api/members", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, email }),
+      });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        inviteFeedback.textContent = data.error || "Could not invite member.";
+        inviteFeedback.classList.add("error");
+      } else {
+        inviteFeedback.textContent =
+          data.message || "Member invited and sign-in link sent.";
+        inviteFeedback.classList.add("success");
+        inviteNameInput.value = "";
+        inviteEmailInput.value = "";
+        await loadMembers();
+      }
+    } catch {
+      inviteFeedback.textContent = "Network error. Please try again.";
+      inviteFeedback.classList.add("error");
+    } finally {
+      inviteSubmit.disabled = false;
+    }
+  });
+
   logoutBtn.addEventListener("submit", (e) => e.preventDefault());
   logoutBtn.addEventListener("click", async () => {
     await fetch("/auth/logout", {
@@ -152,5 +353,8 @@
     showSignIn();
   });
 
-  document.addEventListener("DOMContentLoaded", loadSession);
+  document.addEventListener("DOMContentLoaded", () => {
+    registerTimezoneInput.value = detectTimezone();
+    loadSession();
+  });
 })();

@@ -102,6 +102,7 @@ func newWebServer(database *sql.DB) *web.Server {
 	responder := web.NewHouseholdResponder(households, planner, recipes)
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
+		Households:      households,
 		MagicLinkSender: web.LoggingMagicLinkSender,
 		Responder:       responder,
 	})

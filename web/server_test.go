@@ -19,6 +19,7 @@ import (
 )
 
 type testEnv struct {
+	db         *sql.DB
 	auth       *auth.Service
 	households *household.Service
 	sentLinks  map[string]string
@@ -40,12 +41,14 @@ func newTestEnv(t *testing.T, responder web.ChatResponder) *testEnv {
 	}
 
 	env := &testEnv{
+		db:         database,
 		auth:       auth.NewService(database),
 		households: household.NewService(database),
 		sentLinks:  make(map[string]string),
 	}
 	env.server = web.NewServer(web.Config{
-		Auth: env.auth,
+		Auth:       env.auth,
+		Households: env.households,
 		MagicLinkSender: web.MagicLinkSenderFunc(func(_ context.Context, email, verifyURL string) error {
 			env.sentLinks[email] = verifyURL
 			return nil
@@ -362,5 +365,433 @@ func TestChatSendReceiveAndHouseholdIsolation(t *testing.T) {
 	env.server.ServeHTTP(formRec, formReq)
 	if formRec.Code != http.StatusOK {
 		t.Fatalf("form magic-link status = %d, want %d", formRec.Code, http.StatusOK)
+	}
+}
+
+func TestRegisterSuccessAndVerify(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	body, _ := json.Marshal(map[string]string{
+		"household_name": "The Smiths",
+		"member_name":    "Alice",
+		"email":          "Alice@Example.com",
+		"timezone":       "Australia/Sydney",
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://example.test/auth/register", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	env.server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /auth/register status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == web.SessionCookieName {
+			t.Fatalf("POST /auth/register must not set session cookie, got %+v", c)
+		}
+	}
+
+	verifyURL, ok := env.sentLinks["alice@example.com"]
+	if !ok {
+		t.Fatalf("expected magic link for normalized email alice@example.com, got %+v", env.sentLinks)
+	}
+
+	verifyReq := httptest.NewRequest(http.MethodGet, verifyURL, nil)
+	verifyRec := httptest.NewRecorder()
+	env.server.ServeHTTP(verifyRec, verifyReq)
+	if verifyRec.Code != http.StatusSeeOther {
+		t.Fatalf("GET /auth/verify status = %d, want %d: %s", verifyRec.Code, http.StatusSeeOther, verifyRec.Body.String())
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range verifyRec.Result().Cookies() {
+		if c.Name == web.SessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("expected session cookie after verifying registration magic link")
+	}
+
+	// Verify the user is authenticated into the newly created household.
+	membersReq := httptest.NewRequest(http.MethodGet, "/api/members", nil)
+	membersReq.AddCookie(sessionCookie)
+	membersRec := httptest.NewRecorder()
+	env.server.ServeHTTP(membersRec, membersReq)
+	if membersRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/members status = %d, want %d: %s", membersRec.Code, http.StatusOK, membersRec.Body.String())
+	}
+	var payload struct {
+		Members []struct {
+			ID          string `json:"id"`
+			HouseholdID string `json:"household_id"`
+			Name        string `json:"name"`
+		} `json:"members"`
+	}
+	if err := json.NewDecoder(membersRec.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode members: %v", err)
+	}
+	if len(payload.Members) != 1 || payload.Members[0].Name != "Alice" {
+		t.Fatalf("members = %+v, want single member Alice", payload.Members)
+	}
+
+	// Form-encoded registration also works.
+	form := url.Values{
+		"household_name": {"Form House"},
+		"member_name":    {"Bob"},
+		"email":          {"bob@example.com"},
+		"timezone":       {"UTC"},
+	}
+	formReq := httptest.NewRequest(http.MethodPost, "http://example.test/auth/register", strings.NewReader(form.Encode()))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formRec := httptest.NewRecorder()
+	env.server.ServeHTTP(formRec, formReq)
+	if formRec.Code != http.StatusOK {
+		t.Fatalf("form POST /auth/register status = %d, want %d: %s", formRec.Code, http.StatusOK, formRec.Body.String())
+	}
+	if _, ok := env.sentLinks["bob@example.com"]; !ok {
+		t.Fatal("expected magic link for form-registered bob@example.com")
+	}
+}
+
+func TestRegisterDuplicateEmailAntiEnumeration(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	// Fresh registration.
+	freshBody, _ := json.Marshal(map[string]string{
+		"household_name": "Original House",
+		"member_name":    "Alice",
+		"email":          "alice@example.com",
+		"timezone":       "UTC",
+	})
+	freshReq := httptest.NewRequest(http.MethodPost, "http://example.test/auth/register", bytes.NewReader(freshBody))
+	freshReq.Header.Set("Content-Type", "application/json")
+	freshRec := httptest.NewRecorder()
+	env.server.ServeHTTP(freshRec, freshReq)
+	if freshRec.Code != http.StatusOK {
+		t.Fatalf("fresh register status = %d, want %d", freshRec.Code, http.StatusOK)
+	}
+	firstLink := env.sentLinks["alice@example.com"]
+
+	// Duplicate registration with same email (different casing) and different household name.
+	dupBody, _ := json.Marshal(map[string]string{
+		"household_name": "Attacker House",
+		"member_name":    "Mallory",
+		"email":          "ALICE@example.com",
+		"timezone":       "America/New_York",
+	})
+	dupReq := httptest.NewRequest(http.MethodPost, "http://example.test/auth/register", bytes.NewReader(dupBody))
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupRec := httptest.NewRecorder()
+	env.server.ServeHTTP(dupRec, dupReq)
+
+	if dupRec.Code != http.StatusOK {
+		t.Fatalf("duplicate register status = %d, want %d", dupRec.Code, http.StatusOK)
+	}
+	if dupRec.Body.String() != freshRec.Body.String() {
+		t.Fatalf("duplicate response body = %q, want identical %q", dupRec.Body.String(), freshRec.Body.String())
+	}
+	if env.sentLinks["alice@example.com"] != firstLink {
+		t.Fatal("duplicate registration should not send a new magic link")
+	}
+
+	// Verify no orphan household or member was left behind and original household is untouched.
+	var hhCount, memberCount int
+	if err := env.db.QueryRow(`SELECT COUNT(*) FROM household`).Scan(&hhCount); err != nil {
+		t.Fatalf("count households: %v", err)
+	}
+	if err := env.db.QueryRow(`SELECT COUNT(*) FROM member`).Scan(&memberCount); err != nil {
+		t.Fatalf("count members: %v", err)
+	}
+	if hhCount != 1 || memberCount != 1 {
+		t.Fatalf("counts after duplicate register: households=%d members=%d, want 1 and 1", hhCount, memberCount)
+	}
+	var hhName string
+	if err := env.db.QueryRow(`SELECT name FROM household`).Scan(&hhName); err != nil {
+		t.Fatalf("read household name: %v", err)
+	}
+	if hhName != "Original House" {
+		t.Fatalf("existing household name = %q, want %q", hhName, "Original House")
+	}
+}
+
+func TestRegisterValidationErrors(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "missing household_name",
+			body: `{"household_name":"   ","member_name":"Alice","email":"alice@example.com","timezone":"UTC"}`,
+		},
+		{
+			name: "missing member_name",
+			body: `{"household_name":"House","member_name":"","email":"alice@example.com","timezone":"UTC"}`,
+		},
+		{
+			name: "invalid timezone",
+			body: `{"household_name":"House","member_name":"Alice","email":"alice@example.com","timezone":"Not/A_Zone"}`,
+		},
+		{
+			name: "missing timezone",
+			body: `{"household_name":"House","member_name":"Alice","email":"alice@example.com","timezone":""}`,
+		},
+		{
+			name: "invalid email",
+			body: `{"household_name":"House","member_name":"Alice","email":"not-an-email","timezone":"UTC"}`,
+		},
+		{
+			name: "malformed json",
+			body: `{bad json`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://example.test/auth/register", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			env.server.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+			}
+			var errResp struct {
+				Error string `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil || errResp.Error == "" {
+				t.Fatalf("expected JSON error field, got %q", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestMembersEndpointsAuthAndInvite(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	// Unauthenticated GET and POST return 401.
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		req := httptest.NewRequest(method, "/api/members", strings.NewReader(`{"name":"Bob","email":"bob@example.com"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		env.server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s /api/members status = %d, want %d", method, rec.Code, http.StatusUnauthorized)
+		}
+	}
+
+	hhID, _ := env.createLinkedMember(t, "Alice's House", "Alice", "alice@example.com")
+	aliceCookie := env.signIn(t, "alice@example.com")
+
+	// Invite Bob.
+	inviteBody, _ := json.Marshal(map[string]string{
+		"name":  "Bob",
+		"email": "Bob@Example.com",
+	})
+	inviteReq := httptest.NewRequest(http.MethodPost, "http://example.test/api/members", bytes.NewReader(inviteBody))
+	inviteReq.Header.Set("Content-Type", "application/json")
+	inviteReq.AddCookie(aliceCookie)
+	inviteRec := httptest.NewRecorder()
+	env.server.ServeHTTP(inviteRec, inviteReq)
+	if inviteRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/members status = %d, want %d: %s", inviteRec.Code, http.StatusCreated, inviteRec.Body.String())
+	}
+
+	var created struct {
+		Member struct {
+			ID          string `json:"id"`
+			HouseholdID string `json:"household_id"`
+			Name        string `json:"name"`
+		} `json:"member"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(inviteRec.Body).Decode(&created); err != nil {
+		t.Fatalf("decode invite response: %v", err)
+	}
+	if created.Member.ID == "" || created.Member.HouseholdID != hhID || created.Member.Name != "Bob" {
+		t.Fatalf("created member = %+v, want Bob in household %s", created.Member, hhID)
+	}
+
+	// Bob verifies his magic link and authenticates into the same household.
+	bobVerifyURL, ok := env.sentLinks["bob@example.com"]
+	if !ok {
+		t.Fatal("expected magic link for invited bob@example.com")
+	}
+	verifyReq := httptest.NewRequest(http.MethodGet, bobVerifyURL, nil)
+	verifyRec := httptest.NewRecorder()
+	env.server.ServeHTTP(verifyRec, verifyReq)
+	if verifyRec.Code != http.StatusSeeOther {
+		t.Fatalf("Bob verify status = %d, want %d", verifyRec.Code, http.StatusSeeOther)
+	}
+	var bobCookie *http.Cookie
+	for _, c := range verifyRec.Result().Cookies() {
+		if c.Name == web.SessionCookieName {
+			bobCookie = c
+		}
+	}
+	if bobCookie == nil {
+		t.Fatal("expected session cookie for Bob")
+	}
+
+	// Bob lists members and sees both Alice and Bob.
+	listReq := httptest.NewRequest(http.MethodGet, "/api/members", nil)
+	listReq.AddCookie(bobCookie)
+	listRec := httptest.NewRecorder()
+	env.server.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("Bob GET /api/members status = %d, want %d", listRec.Code, http.StatusOK)
+	}
+	var listed struct {
+		Members []struct {
+			ID          string `json:"id"`
+			HouseholdID string `json:"household_id"`
+			Name        string `json:"name"`
+		} `json:"members"`
+	}
+	if err := json.NewDecoder(listRec.Body).Decode(&listed); err != nil {
+		t.Fatalf("decode members: %v", err)
+	}
+	if len(listed.Members) != 2 {
+		t.Fatalf("expected 2 members, got %+v", listed.Members)
+	}
+	for _, m := range listed.Members {
+		if m.HouseholdID != hhID {
+			t.Fatalf("member %+v has household %q, want %q", m, m.HouseholdID, hhID)
+		}
+	}
+}
+
+func TestAddMemberDuplicateEmailNoOrphan(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	hhID, _ := env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	_, _ = env.createLinkedMember(t, "House B", "Bob", "bob@example.com")
+	aliceCookie := env.signIn(t, "alice@example.com")
+
+	// Alice tries to invite bob@example.com (already linked to House B).
+	body, _ := json.Marshal(map[string]string{
+		"name":  "Bob Clone",
+		"email": "bob@example.com",
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://example.test/api/members", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(aliceCookie)
+	rec := httptest.NewRecorder()
+	env.server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate invite status = %d, want %d: %s", rec.Code, http.StatusConflict, rec.Body.String())
+	}
+
+	// Ensure no orphan member was left in House A.
+	members, err := env.households.ListMembers(context.Background(), hhID)
+	if err != nil {
+		t.Fatalf("list members: %v", err)
+	}
+	if len(members) != 1 || members[0].Name != "Alice" {
+		t.Fatalf("House A members = %+v, want only Alice (no orphan)", members)
+	}
+}
+
+func TestAddMemberValidationErrors(t *testing.T) {
+	env := newTestEnv(t, nil)
+	_, _ = env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	cookie := env.signIn(t, "alice@example.com")
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "blank name", body: `{"name":"  ","email":"bob@example.com"}`},
+		{name: "invalid email", body: `{"name":"Bob","email":"bad-email"}`},
+		{name: "malformed json", body: `{bad`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://example.test/api/members", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			env.server.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestMembersCrossHouseholdIsolation(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	hhA, _ := env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	hhB, _ := env.createLinkedMember(t, "House B", "Bob", "bob@example.com")
+	aliceCookie := env.signIn(t, "alice@example.com")
+	bobCookie := env.signIn(t, "bob@example.com")
+
+	// Alice invites Carol -> Carol must only appear in House A, not House B.
+	inviteReq := httptest.NewRequest(http.MethodPost, "http://example.test/api/members", strings.NewReader(`{"name":"Carol","email":"carol@example.com"}`))
+	inviteReq.Header.Set("Content-Type", "application/json")
+	inviteReq.AddCookie(aliceCookie)
+	inviteRec := httptest.NewRecorder()
+	env.server.ServeHTTP(inviteRec, inviteReq)
+	if inviteRec.Code != http.StatusCreated {
+		t.Fatalf("Alice invite Carol status = %d, want %d", inviteRec.Code, http.StatusCreated)
+	}
+
+	// Bob lists members -> sees only Bob in House B.
+	listBReq := httptest.NewRequest(http.MethodGet, "/api/members", nil)
+	listBReq.AddCookie(bobCookie)
+	listBRec := httptest.NewRecorder()
+	env.server.ServeHTTP(listBRec, listBReq)
+	if listBRec.Code != http.StatusOK {
+		t.Fatalf("Bob GET /api/members status = %d, want %d", listBRec.Code, http.StatusOK)
+	}
+	var payload struct {
+		Members []struct {
+			HouseholdID string `json:"household_id"`
+			Name        string `json:"name"`
+		} `json:"members"`
+	}
+	if err := json.NewDecoder(listBRec.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode Bob members: %v", err)
+	}
+	if len(payload.Members) != 1 || payload.Members[0].Name != "Bob" || payload.Members[0].HouseholdID != hhB {
+		t.Fatalf("Bob saw unexpected members (hhA=%s, hhB=%s): %+v", hhA, hhB, payload.Members)
+	}
+}
+
+func TestNilHouseholdsServiceFailsCleanly(t *testing.T) {
+	env := newTestEnv(t, nil)
+	_, _ = env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	cookie := env.signIn(t, "alice@example.com")
+
+	srv := web.NewServer(web.Config{
+		Auth: env.auth,
+	})
+
+	regReq := httptest.NewRequest(http.MethodPost, "/auth/register", strings.NewReader(`{"household_name":"H","member_name":"M","email":"m@example.com","timezone":"UTC"}`))
+	regReq.Header.Set("Content-Type", "application/json")
+	regRec := httptest.NewRecorder()
+	srv.ServeHTTP(regRec, regReq)
+	if regRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /auth/register with nil Households status = %d, want %d", regRec.Code, http.StatusServiceUnavailable)
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/members", nil)
+	listReq.AddCookie(cookie)
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/members with nil Households status = %d, want %d", listRec.Code, http.StatusServiceUnavailable)
+	}
+
+	addReq := httptest.NewRequest(http.MethodPost, "/api/members", strings.NewReader(`{"name":"Bob","email":"bob@example.com"}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	addReq.AddCookie(cookie)
+	addRec := httptest.NewRecorder()
+	srv.ServeHTTP(addRec, addReq)
+	if addRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/members with nil Households status = %d, want %d", addRec.Code, http.StatusServiceUnavailable)
 	}
 }

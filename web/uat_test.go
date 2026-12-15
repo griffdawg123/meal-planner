@@ -58,7 +58,8 @@ func newUATEnv(t *testing.T) *uatEnv {
 	}
 	responder := web.NewHouseholdResponder(households, planner, recipes)
 	env.server = web.NewServer(web.Config{
-		Auth: authentication,
+		Auth:       authentication,
+		Households: households,
 		MagicLinkSender: web.MagicLinkSenderFunc(func(_ context.Context, email, verifyURL string) error {
 			env.sentLinks[email] = verifyURL
 			return nil
@@ -337,5 +338,106 @@ func TestUATHouseholdScopingIsolation(t *testing.T) {
 	}
 	if reply := env.sendChat(t, cookieB, "shopping list"); strings.Contains(reply, "milk") {
 		t.Errorf("Bob saw Household A shopping list: %q", reply)
+	}
+}
+
+func TestUATTwoPersonSelfServiceOnboarding(t *testing.T) {
+	env := newUATEnv(t)
+
+	// 1. User 1 registers a brand-new household via POST /auth/register.
+	regBody, _ := json.Marshal(map[string]string{
+		"household_name": "The Kitchen Crew",
+		"member_name":    "Alice",
+		"email":          "alice@example.com",
+		"timezone":       "Australia/Sydney",
+	})
+	regReq := httptest.NewRequest(http.MethodPost, "http://uat.test/auth/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regRec := httptest.NewRecorder()
+	env.server.ServeHTTP(regRec, regReq)
+	if regRec.Code != http.StatusOK {
+		t.Fatalf("Alice register status = %d, want %d: %s", regRec.Code, http.StatusOK, regRec.Body.String())
+	}
+
+	// 2. User 1 verifies her magic link.
+	aliceVerifyURL, ok := env.sentLinks["alice@example.com"]
+	if !ok {
+		t.Fatal("expected magic link for Alice after registration")
+	}
+	aliceVerifyReq := httptest.NewRequest(http.MethodGet, aliceVerifyURL, nil)
+	aliceVerifyRec := httptest.NewRecorder()
+	env.server.ServeHTTP(aliceVerifyRec, aliceVerifyReq)
+	if aliceVerifyRec.Code != http.StatusSeeOther {
+		t.Fatalf("Alice verify status = %d, want %d", aliceVerifyRec.Code, http.StatusSeeOther)
+	}
+	var aliceCookie *http.Cookie
+	for _, c := range aliceVerifyRec.Result().Cookies() {
+		if c.Name == web.SessionCookieName {
+			aliceCookie = c
+		}
+	}
+	if aliceCookie == nil {
+		t.Fatal("expected session cookie for Alice")
+	}
+
+	// 3. User 1 invites User 2 via POST /api/members.
+	inviteBody, _ := json.Marshal(map[string]string{
+		"name":  "Bob",
+		"email": "bob@example.com",
+	})
+	inviteReq := httptest.NewRequest(http.MethodPost, "http://uat.test/api/members", bytes.NewReader(inviteBody))
+	inviteReq.Header.Set("Content-Type", "application/json")
+	inviteReq.AddCookie(aliceCookie)
+	inviteRec := httptest.NewRecorder()
+	env.server.ServeHTTP(inviteRec, inviteReq)
+	if inviteRec.Code != http.StatusCreated {
+		t.Fatalf("Alice invite Bob status = %d, want %d: %s", inviteRec.Code, http.StatusCreated, inviteRec.Body.String())
+	}
+
+	// 4. User 2 verifies his magic link.
+	bobVerifyURL, ok := env.sentLinks["bob@example.com"]
+	if !ok {
+		t.Fatal("expected magic link for Bob after invite")
+	}
+	bobVerifyReq := httptest.NewRequest(http.MethodGet, bobVerifyURL, nil)
+	bobVerifyRec := httptest.NewRecorder()
+	env.server.ServeHTTP(bobVerifyRec, bobVerifyReq)
+	if bobVerifyRec.Code != http.StatusSeeOther {
+		t.Fatalf("Bob verify status = %d, want %d", bobVerifyRec.Code, http.StatusSeeOther)
+	}
+	var bobCookie *http.Cookie
+	for _, c := range bobVerifyRec.Result().Cookies() {
+		if c.Name == web.SessionCookieName {
+			bobCookie = c
+		}
+	}
+	if bobCookie == nil {
+		t.Fatal("expected session cookie for Bob")
+	}
+
+	// 5. Both interact in the same household chat and see shared data.
+	_ = env.sendChat(t, aliceCookie, "add olive oil")
+	if reply := env.sendChat(t, bobCookie, "shopping list"); !strings.Contains(strings.ToLower(reply), "olive oil") {
+		t.Fatalf("Bob shopping list reply = %q, expected to contain olive oil added by Alice", reply)
+	}
+
+	// 6. Both appear in GET /api/members for Bob.
+	membersReq := httptest.NewRequest(http.MethodGet, "http://uat.test/api/members", nil)
+	membersReq.AddCookie(bobCookie)
+	membersRec := httptest.NewRecorder()
+	env.server.ServeHTTP(membersRec, membersReq)
+	if membersRec.Code != http.StatusOK {
+		t.Fatalf("Bob GET /api/members status = %d, want %d", membersRec.Code, http.StatusOK)
+	}
+	var membersResp struct {
+		Members []struct {
+			Name string `json:"name"`
+		} `json:"members"`
+	}
+	if err := json.NewDecoder(membersRec.Body).Decode(&membersResp); err != nil {
+		t.Fatalf("decode members: %v", err)
+	}
+	if len(membersResp.Members) != 2 {
+		t.Fatalf("expected 2 household members, got %+v", membersResp.Members)
 	}
 }
