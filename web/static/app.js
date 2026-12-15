@@ -38,6 +38,7 @@
   const providerModelInput = document.getElementById("provider-model");
   const providerApiKeyRefInput = document.getElementById("provider-api-key-ref");
   const providerSubmit = document.getElementById("provider-submit");
+  const providerTest = document.getElementById("provider-test");
   const providerReset = document.getElementById("provider-reset");
   const providerFeedback = document.getElementById("provider-feedback");
   const logoutBtn = document.getElementById("logout-btn");
@@ -324,6 +325,8 @@
     }
   });
 
+  let currentProviderSource = "none";
+
   function renderProvider(data) {
     if (Array.isArray(data.presets) && data.presets.length > 0) {
       const nextMap = {};
@@ -339,6 +342,7 @@
     }
 
     const source = data.source || "none";
+    currentProviderSource = source;
     const summaryParts = [];
     if (data.provider) {
       summaryParts.push(data.provider);
@@ -434,6 +438,7 @@
     }
 
     providerSubmit.disabled = true;
+    providerTest.disabled = true;
     providerReset.disabled = true;
     try {
       const res = await fetch("/api/provider", {
@@ -460,6 +465,57 @@
       providerFeedback.classList.add("error");
     } finally {
       providerSubmit.disabled = false;
+      providerTest.disabled = false;
+      providerReset.disabled = false;
+    }
+  });
+
+  providerTest.addEventListener("click", async () => {
+    providerFeedback.textContent = "Testing connection…";
+    providerFeedback.className = "feedback";
+
+    const provider = providerSelect.value;
+    const base_url = providerBaseUrlInput.value.trim();
+    const model = providerModelInput.value.trim();
+    const api_key_ref = providerApiKeyRefInput.value.trim();
+
+    const hasKeyRef = api_key_ref.length > 0;
+    const payload =
+      hasKeyRef || (currentProviderSource === "none" && (model || base_url))
+        ? { provider, base_url, model, api_key_ref }
+        : {};
+
+    providerSubmit.disabled = true;
+    providerTest.disabled = true;
+    providerReset.disabled = true;
+    try {
+      const res = await fetch("/api/provider/test", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        const modelLabel = data.model || model || "model";
+        const latencyLabel = typeof data.latency_ms === "number" ? data.latency_ms + " ms" : "";
+        const details = latencyLabel ? modelLabel + ", " + latencyLabel : modelLabel;
+        providerFeedback.textContent = "Connection succeeded (" + details + ").";
+        providerFeedback.className = "feedback success";
+      } else {
+        providerFeedback.textContent = data.error || "Connection test failed.";
+        providerFeedback.className = "feedback error";
+      }
+    } catch {
+      providerFeedback.textContent = "Network error. Please try again.";
+      providerFeedback.className = "feedback error";
+    } finally {
+      providerSubmit.disabled = false;
+      providerTest.disabled = false;
       providerReset.disabled = false;
     }
   });
@@ -468,6 +524,7 @@
     providerFeedback.textContent = "";
     providerFeedback.className = "feedback";
     providerSubmit.disabled = true;
+    providerTest.disabled = true;
     providerReset.disabled = true;
     try {
       const res = await fetch("/api/provider", {
@@ -495,6 +552,7 @@
       providerFeedback.classList.add("error");
     } finally {
       providerSubmit.disabled = false;
+      providerTest.disabled = false;
       providerReset.disabled = false;
     }
   });

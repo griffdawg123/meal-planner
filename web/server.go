@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -79,6 +80,9 @@ type Config struct {
 	Households *household.Service
 	// ProviderConfigs stores per-household model provider settings and the optional deployment default.
 	ProviderConfigs *llm.ProviderConfigs
+	// ProviderHTTPClient overrides the HTTP client used by POST /api/provider/test. When nil,
+	// llm.TestConnection uses its default bounded client.
+	ProviderHTTPClient *http.Client
 	// MagicLinkSender delivers generated magic-link URLs. When nil, links are logged.
 	MagicLinkSender MagicLinkSender
 	// Responder generates assistant replies to chat messages. When nil, a default shell responder is used.
@@ -92,14 +96,15 @@ type Config struct {
 
 // Server handles HTTP requests for the web chat UI and magic-link authentication.
 type Server struct {
-	auth            *auth.Service
-	households      *household.Service
-	providerConfigs *llm.ProviderConfigs
-	magicLinkSender MagicLinkSender
-	responder       ChatResponder
-	baseURL         string
-	secureCookies   bool
-	mux             *http.ServeMux
+	auth               *auth.Service
+	households         *household.Service
+	providerConfigs    *llm.ProviderConfigs
+	providerHTTPClient *http.Client
+	magicLinkSender    MagicLinkSender
+	responder          ChatResponder
+	baseURL            string
+	secureCookies      bool
+	mux                *http.ServeMux
 
 	mu       sync.RWMutex
 	messages map[string][]Message
@@ -115,15 +120,16 @@ func NewServer(cfg Config) *Server {
 	}
 
 	s := &Server{
-		auth:            cfg.Auth,
-		households:      cfg.Households,
-		providerConfigs: cfg.ProviderConfigs,
-		magicLinkSender: cfg.MagicLinkSender,
-		responder:       responder,
-		baseURL:         strings.TrimRight(cfg.BaseURL, "/"),
-		secureCookies:   cfg.SecureCookies,
-		mux:             http.NewServeMux(),
-		messages:        make(map[string][]Message),
+		auth:               cfg.Auth,
+		households:         cfg.Households,
+		providerConfigs:    cfg.ProviderConfigs,
+		providerHTTPClient: cfg.ProviderHTTPClient,
+		magicLinkSender:    cfg.MagicLinkSender,
+		responder:          responder,
+		baseURL:            strings.TrimRight(cfg.BaseURL, "/"),
+		secureCookies:      cfg.SecureCookies,
+		mux:                http.NewServeMux(),
+		messages:           make(map[string][]Message),
 	}
 	s.routes()
 	return s
@@ -170,6 +176,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/provider", s.handleGetProvider)
 	s.mux.HandleFunc("PUT /api/provider", s.handlePutProvider)
 	s.mux.HandleFunc("DELETE /api/provider", s.handleDeleteProvider)
+	s.mux.HandleFunc("POST /api/provider/test", s.handleTestProvider)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -627,28 +634,14 @@ func (s *Server) handleGetProvider(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, providerStatusResponse(cfg, source))
 }
 
-func (s *Server) handlePutProvider(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.authenticate(w, r)
-	if !ok {
-		return
-	}
-	if s.providerConfigs == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "model provider configuration is unavailable")
-		return
-	}
+type providerConfigRequest struct {
+	Provider  string `json:"provider"`
+	BaseURL   string `json:"base_url"`
+	Model     string `json:"model"`
+	APIKeyRef string `json:"api_key_ref"`
+}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	var req struct {
-		Provider  string `json:"provider"`
-		BaseURL   string `json:"base_url"`
-		Model     string `json:"model"`
-		APIKeyRef string `json:"api_key_ref"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-
+func normalizeProviderInput(req providerConfigRequest) llm.ProviderConfig {
 	provider := strings.ToLower(strings.TrimSpace(req.Provider))
 	baseURL := strings.TrimSpace(req.BaseURL)
 	model := strings.TrimSpace(req.Model)
@@ -663,12 +656,32 @@ func (s *Server) handlePutProvider(w http.ResponseWriter, r *http.Request) {
 		provider = "custom"
 	}
 
-	cfg := llm.ProviderConfig{
+	return llm.ProviderConfig{
 		Provider: provider,
 		BaseURL:  baseURL,
 		Model:    model,
 		APIKey:   llm.SecretRef(apiKeyRef),
 	}
+}
+
+func (s *Server) handlePutProvider(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.providerConfigs == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "model provider configuration is unavailable")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req providerConfigRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	cfg := normalizeProviderInput(req)
 	if err := cfg.Validate(); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -684,6 +697,88 @@ func (s *Server) handlePutProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, providerStatusResponse(cfg, llm.ProviderSourceHousehold))
+}
+
+type providerTestResponse struct {
+	OK        bool   `json:"ok"`
+	Provider  string `json:"provider,omitempty"`
+	Model     string `json:"model,omitempty"`
+	LatencyMS int64  `json:"latency_ms"`
+	Category  string `json:"category,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.providerConfigs == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "model provider configuration is unavailable")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req providerConfigRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	hasFormValues := strings.TrimSpace(req.Provider) != "" ||
+		strings.TrimSpace(req.BaseURL) != "" ||
+		strings.TrimSpace(req.Model) != "" ||
+		strings.TrimSpace(req.APIKeyRef) != ""
+
+	var cfg llm.ProviderConfig
+	if hasFormValues {
+		cfg = normalizeProviderInput(req)
+	} else {
+		var source llm.ProviderSource
+		var err error
+		cfg, source, err = s.providerConfigs.LookupForHousehold(r.Context(), principal.HouseholdID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "could not load model provider")
+			return
+		}
+		if source == llm.ProviderSourceNone {
+			writeJSON(w, http.StatusOK, providerTestResponse{
+				OK:       false,
+				Category: "not_configured",
+				Error:    "No model provider is configured.",
+			})
+			return
+		}
+	}
+
+	result, err := llm.TestConnection(r.Context(), cfg, s.providerHTTPClient)
+	if err != nil {
+		category := string(llm.ConnectionErrProviderError)
+		message := err.Error()
+		var connErr *llm.ConnectionError
+		if errors.As(err, &connErr) {
+			category = string(connErr.Category)
+			message = connErr.Error()
+		}
+		writeJSON(w, http.StatusOK, providerTestResponse{
+			OK:        false,
+			Category:  category,
+			Error:     message,
+			LatencyMS: result.Latency.Milliseconds(),
+		})
+		return
+	}
+
+	model := result.Model
+	if model == "" {
+		model = cfg.Model
+	}
+	writeJSON(w, http.StatusOK, providerTestResponse{
+		OK:        true,
+		Provider:  effectiveProviderName(cfg),
+		Model:     model,
+		LatencyMS: result.Latency.Milliseconds(),
+	})
 }
 
 func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {

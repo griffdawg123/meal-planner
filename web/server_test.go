@@ -807,20 +807,22 @@ func TestProviderEndpointsRequireAuth(t *testing.T) {
 
 	for _, tc := range []struct {
 		method string
+		path   string
 		body   string
 	}{
-		{http.MethodGet, ""},
-		{http.MethodPut, `{"provider":"openai","model":"gpt-4o-mini","api_key_ref":"env:OPENAI_API_KEY"}`},
-		{http.MethodDelete, ""},
+		{http.MethodGet, "/api/provider", ""},
+		{http.MethodPut, "/api/provider", `{"provider":"openai","model":"gpt-4o-mini","api_key_ref":"env:OPENAI_API_KEY"}`},
+		{http.MethodDelete, "/api/provider", ""},
+		{http.MethodPost, "/api/provider/test", `{}`},
 	} {
-		req := httptest.NewRequest(tc.method, "/api/provider", strings.NewReader(tc.body))
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		if tc.body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
-			t.Errorf("%s /api/provider unauthenticated status = %d, want %d", tc.method, rec.Code, http.StatusUnauthorized)
+			t.Errorf("%s %s unauthenticated status = %d, want %d", tc.method, tc.path, rec.Code, http.StatusUnauthorized)
 		}
 	}
 }
@@ -836,13 +838,15 @@ func TestNilProviderConfigsReturns503(t *testing.T) {
 
 	for _, tc := range []struct {
 		method string
+		path   string
 		body   string
 	}{
-		{http.MethodGet, ""},
-		{http.MethodPut, `{"provider":"openai","model":"gpt-4o-mini","api_key_ref":"env:OPENAI_API_KEY"}`},
-		{http.MethodDelete, ""},
+		{http.MethodGet, "/api/provider", ""},
+		{http.MethodPut, "/api/provider", `{"provider":"openai","model":"gpt-4o-mini","api_key_ref":"env:OPENAI_API_KEY"}`},
+		{http.MethodDelete, "/api/provider", ""},
+		{http.MethodPost, "/api/provider/test", `{}`},
 	} {
-		req := httptest.NewRequest(tc.method, "/api/provider", strings.NewReader(tc.body))
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		if tc.body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -850,7 +854,7 @@ func TestNilProviderConfigsReturns503(t *testing.T) {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusServiceUnavailable {
-			t.Errorf("%s /api/provider with nil ProviderConfigs status = %d, want %d", tc.method, rec.Code, http.StatusServiceUnavailable)
+			t.Errorf("%s %s with nil ProviderConfigs status = %d, want %d", tc.method, tc.path, rec.Code, http.StatusServiceUnavailable)
 		}
 	}
 }
@@ -1115,6 +1119,7 @@ func TestIndexIncludesProviderPanel(t *testing.T) {
 		`id="provider-base-url"`,
 		`id="provider-model"`,
 		`id="provider-api-key-ref"`,
+		`id="provider-test"`,
 		`id="provider-reset"`,
 		`id="provider-feedback"`,
 	} {
@@ -1122,4 +1127,178 @@ func TestIndexIncludesProviderPanel(t *testing.T) {
 			t.Errorf("GET / HTML missing %s", want)
 		}
 	}
+}
+
+func TestProviderTestEndpoint(t *testing.T) {
+	const deploySecret = "sk-deploy-secret-xyz789"
+	const householdSecret = "sk-household-secret-abc123"
+	const unsavedSecret = "sk-unsaved-secret-def456"
+	t.Setenv("TEST_DEPLOY_LLM_KEY", deploySecret)
+	t.Setenv("TEST_HOUSEHOLD_LLM_KEY", householdSecret)
+	t.Setenv("TEST_UNSAVED_LLM_KEY", unsavedSecret)
+
+	type testResp struct {
+		OK        bool   `json:"ok"`
+		Provider  string `json:"provider"`
+		Model     string `json:"model"`
+		LatencyMS int64  `json:"latency_ms"`
+		Category  string `json:"category"`
+		Error     string `json:"error"`
+	}
+
+	postTest := func(t *testing.T, srv *web.Server, cookie *http.Cookie, body string) (*httptest.ResponseRecorder, testResp) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/provider/test", strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		var out testResp
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode /api/provider/test response %q: %v", rec.Body.String(), err)
+			}
+		}
+		return rec, out
+	}
+
+	t.Run("unconfigured household returns not_configured", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		_, _ = env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+		cookie := env.signIn(t, "alice@example.com")
+
+		srv := web.NewServer(web.Config{
+			Auth:            env.auth,
+			Households:      env.households,
+			ProviderConfigs: llm.NewProviderConfigs(env.db, nil),
+		})
+
+		rec, got := postTest(t, srv, cookie, `{}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if got.OK || got.Category != "not_configured" {
+			t.Fatalf("got = %+v, want ok=false category=not_configured", got)
+		}
+	})
+
+	t.Run("malformed JSON returns 400", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		_, _ = env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+		cookie := env.signIn(t, "alice@example.com")
+
+		srv := web.NewServer(web.Config{
+			Auth:            env.auth,
+			Households:      env.households,
+			ProviderConfigs: llm.NewProviderConfigs(env.db, nil),
+		})
+
+		rec, _ := postTest(t, srv, cookie, `{not json`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+	})
+
+	t.Run("deployment default and saved household and unsaved form values without persisting", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				authHeader := r.Header.Get("Authorization")
+				if authHeader == "Bearer "+deploySecret {
+					_, _ = w.Write([]byte(`{"model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+					return
+				}
+				if authHeader == "Bearer "+householdSecret {
+					_, _ = w.Write([]byte(`{"model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+					return
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"bad key: ` + strings.TrimPrefix(authHeader, "Bearer ") + `"}}`))
+			case "/v1/messages":
+				if r.Header.Get("x-api-key") == unsavedSecret {
+					_, _ = w.Write([]byte(`{"model":"claude-3-5-haiku-latest","content":[{"type":"text","text":"ok"}]}`))
+					return
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"unauthorized"}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer upstream.Close()
+
+		env := newTestEnv(t, nil)
+		hh, _ := env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+		cookie := env.signIn(t, "alice@example.com")
+
+		deployment := llm.ProviderConfig{
+			Provider: "openai",
+			BaseURL:  upstream.URL + "/v1",
+			Model:    "gpt-4o-mini",
+			APIKey:   "env:TEST_DEPLOY_LLM_KEY",
+		}
+		providerConfigs := llm.NewProviderConfigs(env.db, &deployment)
+		srv := web.NewServer(web.Config{
+			Auth:               env.auth,
+			Households:         env.households,
+			ProviderConfigs:    providerConfigs,
+			ProviderHTTPClient: upstream.Client(),
+		})
+
+		// 1. Test deployment default with empty body: passes and never leaks ref or secret.
+		rec, got := postTest(t, srv, cookie, "")
+		if rec.Code != http.StatusOK || !got.OK || got.Provider != "openai" || got.Model != "gpt-4o-mini" {
+			t.Fatalf("deployment test got status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "TEST_DEPLOY_LLM_KEY") || strings.Contains(rec.Body.String(), deploySecret) {
+			t.Fatalf("deployment test leaked secret or ref: %s", rec.Body.String())
+		}
+
+		// 2. Test unsaved form values (Anthropic): passes and does NOT persist to DB.
+		unsavedBody := `{"provider":"anthropic","base_url":"` + upstream.URL + `/v1","model":"claude-3-5-haiku-latest","api_key_ref":"env:TEST_UNSAVED_LLM_KEY"}`
+		rec, got = postTest(t, srv, cookie, unsavedBody)
+		if rec.Code != http.StatusOK || !got.OK || got.Provider != "anthropic" || got.Model != "claude-3-5-haiku-latest" {
+			t.Fatalf("unsaved test got status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		_, source, err := providerConfigs.LookupForHousehold(t.Context(), hh)
+		if err != nil {
+			t.Fatalf("LookupForHousehold: %v", err)
+		}
+		if source != llm.ProviderSourceDeployment {
+			t.Fatalf("source after unsaved test = %q, want %q (must not persist)", source, llm.ProviderSourceDeployment)
+		}
+
+		// 3. Save household override and test saved household config with {}.
+		if err := providerConfigs.Save(t.Context(), hh, llm.ProviderConfig{
+			Provider: "openai",
+			BaseURL:  upstream.URL + "/v1",
+			Model:    "gpt-4o",
+			APIKey:   "env:TEST_HOUSEHOLD_LLM_KEY",
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		rec, got = postTest(t, srv, cookie, `{}`)
+		if rec.Code != http.StatusOK || !got.OK || got.Model != "gpt-4o" {
+			t.Fatalf("saved household test got status=%d body=%s", rec.Code, rec.Body.String())
+		}
+
+		// 4. Failure categories propagate cleanly and redact secrets.
+		badAuthBody := `{"provider":"openai","base_url":"` + upstream.URL + `/v1","model":"gpt-4o-mini","api_key_ref":"env:TEST_UNSAVED_LLM_KEY"}`
+		rec, got = postTest(t, srv, cookie, badAuthBody)
+		if rec.Code != http.StatusOK || got.OK || got.Category != string(llm.ConnectionErrAuthFailed) {
+			t.Fatalf("auth failure got status=%d parsed=%+v", rec.Code, got)
+		}
+		if strings.Contains(rec.Body.String(), unsavedSecret) {
+			t.Fatalf("auth failure leaked secret: %s", rec.Body.String())
+		}
+
+		missingSecretBody := `{"provider":"openai","base_url":"` + upstream.URL + `/v1","model":"gpt-4o-mini","api_key_ref":"env:UNSET_WEB_TEST_KEY"}`
+		rec, got = postTest(t, srv, cookie, missingSecretBody)
+		if rec.Code != http.StatusOK || got.OK || got.Category != string(llm.ConnectionErrSecretUnavailable) {
+			t.Fatalf("missing secret got status=%d parsed=%+v", rec.Code, got)
+		}
+	})
 }
