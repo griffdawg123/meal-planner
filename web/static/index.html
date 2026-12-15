@@ -153,6 +153,20 @@
               >
               <p class="provider-help">Reference an environment variable or file path (optional for custom/local providers); raw API keys are never stored.</p>
             </div>
+            <div class="provider-field">
+              <label for="provider-timeout">Timeout (seconds)</label>
+              <input
+                id="provider-timeout"
+                name="timeout_seconds"
+                type="number"
+                min="0"
+                max="600"
+                step="1"
+                inputmode="numeric"
+                placeholder="60"
+              >
+              <p class="provider-help">How long to wait for each reply. Leave blank for 60s; local models may need 180.</p>
+            </div>
           </div>
           <div class="provider-actions">
             <button id="provider-submit" type="submit" class="btn-primary">Save</button>

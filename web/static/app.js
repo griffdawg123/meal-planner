@@ -39,6 +39,7 @@
   const providerBaseUrlInput = document.getElementById("provider-base-url");
   const providerModelInput = document.getElementById("provider-model");
   const providerApiKeyRefInput = document.getElementById("provider-api-key-ref");
+  const providerTimeoutInput = document.getElementById("provider-timeout");
   const providerSubmit = document.getElementById("provider-submit");
   const providerTest = document.getElementById("provider-test");
   const providerReset = document.getElementById("provider-reset");
@@ -458,6 +459,7 @@
     providerBaseUrlInput.value = data.base_url || presetBaseURLs[providerSelect.value] || "";
     providerModelInput.value = data.model || "";
     providerApiKeyRefInput.value = data.api_key_ref || "";
+    providerTimeoutInput.value = data.timeout_seconds ? String(data.timeout_seconds) : "";
   }
 
   async function loadProvider() {
@@ -511,6 +513,8 @@
     const base_url = providerBaseUrlInput.value.trim();
     const model = providerModelInput.value.trim();
     const api_key_ref = providerApiKeyRefInput.value.trim();
+    const timeoutText = providerTimeoutInput.value.trim();
+    const timeout_seconds = timeoutText === "" ? 0 : Number(timeoutText);
 
     if (!model) {
       providerFeedback.textContent = "Please enter a model name.";
@@ -519,6 +523,11 @@
     }
     if (!api_key_ref && provider !== "custom") {
       providerFeedback.textContent = "Please enter an API key reference.";
+      providerFeedback.classList.add("error");
+      return;
+    }
+    if (!Number.isInteger(timeout_seconds) || timeout_seconds < 0 || timeout_seconds > 600) {
+      providerFeedback.textContent = "Timeout must be a whole number of seconds from 0 to 600.";
       providerFeedback.classList.add("error");
       return;
     }
@@ -531,7 +540,7 @@
         method: "PUT",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider, base_url, model, api_key_ref }),
+        body: JSON.stringify({ provider, base_url, model, api_key_ref, timeout_seconds }),
       });
       if (res.status === 401) {
         showSignIn();
