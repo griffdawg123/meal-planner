@@ -1,7 +1,9 @@
-package shopping
+package shoppinglist
 
 import (
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -37,11 +39,14 @@ func TestBuildCombinesRecipesAndMergesCompatibleUnits(t *testing.T) {
 		},
 	}
 
-	list, err := Build("hh-1", "2026-12-14", recipes, BuildOptions{
+	list, err := Build("  hh-1  ", " 2026-12-14 ", recipes, BuildOptions{
 		Staples: []string{"salt"},
 	})
 	if err != nil {
 		t.Fatalf("Build returned error: %v", err)
+	}
+	if err := list.Validate(); err != nil {
+		t.Fatalf("generated list failed Validate(): %v", err)
 	}
 
 	if list.HouseholdID != "hh-1" {
@@ -49,6 +54,9 @@ func TestBuildCombinesRecipesAndMergesCompatibleUnits(t *testing.T) {
 	}
 	if list.Week != "2026-12-14" {
 		t.Errorf("Week = %q, want %q", list.Week, "2026-12-14")
+	}
+	if list.Status != ListOpen {
+		t.Errorf("Status = %q, want %q", list.Status, ListOpen)
 	}
 	if list.ID == "" {
 		t.Error("expected non-empty list ID")
@@ -79,8 +87,8 @@ func TestBuildCombinesRecipesAndMergesCompatibleUnits(t *testing.T) {
 		if item.Checked {
 			t.Errorf("item %q should start unchecked", item.Name)
 		}
-		if item.OneOff {
-			t.Errorf("item %q should not be marked OneOff", item.Name)
+		if item.Origin != ItemGenerated {
+			t.Errorf("item %q Origin = %q, want %q", item.Name, item.Origin, ItemGenerated)
 		}
 		w, ok := wants[item.Name]
 		if !ok {
@@ -92,6 +100,50 @@ func TestBuildCombinesRecipesAndMergesCompatibleUnits(t *testing.T) {
 		}
 		if len(item.Sources) != w.sources {
 			t.Errorf("item %q has %d sources, want %d", item.Name, len(item.Sources), w.sources)
+		}
+	}
+}
+
+func TestBuildPreservesSingleNonMetricUnitAbove1000Base(t *testing.T) {
+	recipes := []RecipeInput{
+		{
+			RecipeID: "rec-1",
+			Night:    "2026-12-14",
+			Ingredients: []Ingredient{
+				{Name: "Potatoes", Quantity: 1, Unit: "lb"},
+				{Name: "Broth", Quantity: 2, Unit: "cup"},
+			},
+		},
+		{
+			RecipeID: "rec-2",
+			Night:    "2026-12-15",
+			Ingredients: []Ingredient{
+				{Name: "Potatoes", Quantity: 2, Unit: "lbs"},
+				{Name: "Broth", Quantity: 3, Unit: "cups"},
+			},
+		},
+	}
+
+	list, err := Build("hh-1", "2026-12-14", recipes, BuildOptions{})
+	if err != nil {
+		t.Fatalf("Build returned error: %v", err)
+	}
+
+	wants := map[string]struct {
+		qty  float64
+		unit string
+	}{
+		"Broth":    {qty: 5, unit: "cup"},
+		"Potatoes": {qty: 3, unit: "lb"},
+	}
+
+	if len(list.Items) != len(wants) {
+		t.Fatalf("got %d items, want %d: %+v", len(list.Items), len(wants), list.Items)
+	}
+	for _, item := range list.Items {
+		w := wants[item.Name]
+		if item.Quantity != w.qty || item.Unit != w.unit {
+			t.Errorf("item %q = %v %q, want %v %q", item.Name, item.Quantity, item.Unit, w.qty, w.unit)
 		}
 	}
 }
@@ -132,6 +184,7 @@ func TestBuildExcludesStaplesCaseInsensitive(t *testing.T) {
 	recipes := []RecipeInput{
 		{
 			RecipeID: "rec-1",
+			Night:    "2026-12-14",
 			Ingredients: []Ingredient{
 				{Name: "Black Pepper", Quantity: 1, Unit: "tsp"},
 				{Name: "EXTRA VIRGIN OLIVE OIL", Quantity: 2, Unit: "tbsp"},
@@ -170,11 +223,24 @@ func TestBuildValidationErrors(t *testing.T) {
 			week:        "   ",
 		},
 		{
+			name:        "invalid week format",
+			householdID: "hh-1",
+			week:        "12/14/2026",
+		},
+		{
 			name:        "empty ingredient name",
 			householdID: "hh-1",
 			week:        "2026-12-14",
 			recipes: []RecipeInput{{
 				Ingredients: []Ingredient{{Name: " ", Quantity: 1}},
+			}},
+		},
+		{
+			name:        "punctuation-only ingredient name",
+			householdID: "hh-1",
+			week:        "2026-12-14",
+			recipes: []RecipeInput{{
+				Ingredients: []Ingredient{{Name: "!!!", Quantity: 1}},
 			}},
 		},
 		{
@@ -207,8 +273,11 @@ func TestOneOffItemsAndCheckOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddOneOffItem returned error: %v", err)
 	}
-	if !item.OneOff || item.Quantity != 1 || item.Unit != "" {
-		t.Errorf("got %+v, want OneOff=true Quantity=1 Unit=\"\"", item)
+	if item.Origin != ItemManual || item.Quantity != 1 || item.Unit != "" {
+		t.Errorf("got %+v, want Origin=manual Quantity=1 Unit=\"\"", item)
+	}
+	if err := list.Validate(); err != nil {
+		t.Fatalf("list with one-off item failed Validate(): %v", err)
 	}
 
 	if err := list.CheckItem(item.ID); err != nil {
@@ -232,6 +301,12 @@ func TestOneOffItemsAndCheckOff(t *testing.T) {
 	if _, err := list.AddOneOffItem("  ", 1, ""); !errors.Is(err, ErrInvalidInput) {
 		t.Errorf("got err %v, want ErrInvalidInput", err)
 	}
+	if _, err := list.AddOneOffItem("!!!", 1, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("got err %v, want ErrInvalidInput", err)
+	}
+	if _, err := list.AddOneOffItem("Soap", -2, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("got err %v, want ErrInvalidInput", err)
+	}
 }
 
 func TestMemoryStore(t *testing.T) {
@@ -244,6 +319,7 @@ func TestMemoryStore(t *testing.T) {
 	list, err := Build("hh-1", "2026-12-14", []RecipeInput{
 		{
 			RecipeID: "rec-1",
+			Night:    "2026-12-14",
 			Ingredients: []Ingredient{
 				{Name: "Milk", Quantity: 1, Unit: "L"},
 			},
@@ -257,12 +333,12 @@ func TestMemoryStore(t *testing.T) {
 		t.Fatalf("Save returned error: %v", err)
 	}
 
-	added, err := store.AddOneOffItem("hh-1", "2026-12-14", "Paper towels", 2, "rolls")
+	added, err := store.AddOneOffItem(" hh-1 ", " 2026-12-14 ", "Paper towels", 2, "rolls")
 	if err != nil {
 		t.Fatalf("AddOneOffItem returned error: %v", err)
 	}
-	if added.Unit != "roll" || added.Quantity != 2 {
-		t.Errorf("got %v %q, want 2 \"roll\"", added.Quantity, added.Unit)
+	if added.Unit != "roll" || added.Quantity != 2 || added.Origin != ItemManual {
+		t.Errorf("got %+v, want 2 \"roll\" manual", added)
 	}
 
 	if err := store.SetChecked("hh-1", "2026-12-14", added.ID, true); err != nil {
@@ -288,5 +364,55 @@ func TestMemoryStore(t *testing.T) {
 	}
 	if !gotAgain.Items[1].Checked {
 		t.Error("store state was mutated through returned copy")
+	}
+}
+
+func TestMemoryStoreConcurrentAccess(t *testing.T) {
+	store := NewMemoryStore()
+	list, err := Build("hh-1", "2026-12-14", []RecipeInput{
+		{
+			RecipeID: "rec-1",
+			Night:    "2026-12-14",
+			Ingredients: []Ingredient{
+				{Name: "Bread", Quantity: 1, Unit: "loaf"},
+			},
+		},
+	}, BuildOptions{})
+	if err != nil {
+		t.Fatalf("Build returned error: %v", err)
+	}
+	if err := store.Save(list); err != nil {
+		t.Fatalf("Save returned error: %v", err)
+	}
+
+	const workers = 16
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			item, err := store.AddOneOffItem("hh-1", "2026-12-14", fmt.Sprintf("Item %d", i), 1, "")
+			if err != nil {
+				t.Errorf("AddOneOffItem %d: %v", i, err)
+				return
+			}
+			if err := store.SetChecked("hh-1", "2026-12-14", item.ID, i%2 == 0); err != nil {
+				t.Errorf("SetChecked %d: %v", i, err)
+				return
+			}
+			if _, err := store.Get("hh-1", "2026-12-14"); err != nil {
+				t.Errorf("Get %d: %v", i, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	got, err := store.Get("hh-1", "2026-12-14")
+	if err != nil {
+		t.Fatalf("Get after concurrent writes: %v", err)
+	}
+	if len(got.Items) != 1+workers {
+		t.Fatalf("got %d items, want %d", len(got.Items), 1+workers)
 	}
 }

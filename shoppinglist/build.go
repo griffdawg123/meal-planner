@@ -1,8 +1,4 @@
-// Package shopping builds and manages combined weekly household shopping lists
-// from confirmed recipe ingredients, normalizing compatible units, merging
-// duplicate ingredients, excluding household staples, and supporting one-off
-// items and check-off state.
-package shopping
+package shoppinglist
 
 import (
 	"errors"
@@ -16,12 +12,8 @@ import (
 	"github.com/griffdawg123/meal-planner/ingredient"
 )
 
-var (
-	// ErrInvalidInput is returned when a caller passes malformed list or item data.
-	ErrInvalidInput = errors.New("invalid shopping list input")
-	// ErrNotFound is returned when a requested list or item does not exist.
-	ErrNotFound = errors.New("shopping list or item not found")
-)
+// ErrNotFound is returned when a requested list or item does not exist.
+var ErrNotFound = errors.New("shopping list or item not found")
 
 // Ingredient is a single ingredient line from a recipe.
 type Ingredient struct {
@@ -36,32 +28,6 @@ type RecipeInput struct {
 	Night       string
 	DinnerTitle string
 	Ingredients []Ingredient
-}
-
-// RecipeSource records a recipe that contributed to a generated shopping list item.
-type RecipeSource struct {
-	RecipeID    string
-	Night       string
-	DinnerTitle string
-}
-
-// Item is a single line on a household's shopping list.
-type Item struct {
-	ID       string
-	Name     string
-	Quantity float64
-	Unit     string
-	Checked  bool
-	OneOff   bool
-	Sources  []RecipeSource
-}
-
-// List is one household's combined shopping list for a planning week.
-type List struct {
-	ID          string
-	HouseholdID string
-	Week        string
-	Items       []Item
 }
 
 // BuildOptions configures how Build generates a weekly shopping list.
@@ -125,8 +91,8 @@ var unitTable = map[string]normalizedUnit{
 	"cups":        {family: unitFamilyVolume, canonical: "cup", toBase: 240},
 }
 
-// NormalizeUnit maps a raw unit string to its canonical form and dimension family.
-func NormalizeUnit(raw string) normalizedUnit {
+// normalizeUnit maps a raw unit string to its canonical form and dimension family.
+func normalizeUnit(raw string) normalizedUnit {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return normalizedUnit{family: unitFamilyCount, canonical: "", toBase: 1}
@@ -135,8 +101,6 @@ func NormalizeUnit(raw string) normalizedUnit {
 	if u, ok := unitTable[lower]; ok {
 		return u
 	}
-	// Normalize custom/other units (e.g. "cloves" -> "clove", "cans" -> "can")
-	// so identical non-metric units still merge.
 	norm := ingredient.Normalize(lower)
 	return normalizedUnit{family: unitFamilyOther, canonical: norm, toBase: 1}
 }
@@ -153,20 +117,23 @@ type accumulator struct {
 	baseQty     float64
 	singleUnit  string // non-empty if all merged entries shared the same canonical unit
 	mixedUnits  bool
-	sources     []RecipeSource
+	sources     []RecipeReference
 	seenSources map[string]struct{}
 }
 
-// Build combines ingredients from recipes into a single weekly shopping list for
-// householdID and week. Duplicate ingredients with compatible units are merged
-// and summed; incompatible units for the same ingredient are kept as separate
-// lines. Ingredients matching opts.Staples (case-insensitive) are excluded.
+// Build combines ingredients from recipes into a single open weekly shopping
+// list for householdID and week (YYYY-MM-DD). Duplicate ingredients with
+// compatible units are merged and summed; incompatible units for the same
+// ingredient are kept as separate lines. Ingredients matching opts.Staples
+// (case-insensitive) are excluded.
 func Build(householdID, week string, recipes []RecipeInput, opts BuildOptions) (*List, error) {
-	if strings.TrimSpace(householdID) == "" {
-		return nil, fmt.Errorf("%w: household ID is required", ErrInvalidInput)
+	householdID = strings.TrimSpace(householdID)
+	week = strings.TrimSpace(week)
+	if householdID == "" {
+		return nil, fmt.Errorf("%w: list has no household", ErrInvalidInput)
 	}
-	if strings.TrimSpace(week) == "" {
-		return nil, fmt.Errorf("%w: week is required", ErrInvalidInput)
+	if err := validateWeek(week); err != nil {
+		return nil, err
 	}
 
 	staples := buildStapleSet(opts.Staples)
@@ -174,26 +141,26 @@ func Build(householdID, week string, recipes []RecipeInput, opts BuildOptions) (
 	order := make([]mergeKey, 0)
 
 	for _, rec := range recipes {
-		src := RecipeSource{
-			RecipeID:    rec.RecipeID,
-			Night:       rec.Night,
-			DinnerTitle: rec.DinnerTitle,
+		src := RecipeReference{
+			RecipeID:    strings.TrimSpace(rec.RecipeID),
+			Night:       strings.TrimSpace(rec.Night),
+			DinnerTitle: strings.TrimSpace(rec.DinnerTitle),
 		}
 		for _, ing := range rec.Ingredients {
 			rawName := strings.TrimSpace(ing.Name)
-			if rawName == "" {
+			normName := ingredient.Normalize(rawName)
+			if rawName == "" || normName == "" {
 				return nil, fmt.Errorf("%w: ingredient has empty name", ErrInvalidInput)
 			}
 			if !(ing.Quantity > 0) || math.IsInf(ing.Quantity, 1) {
 				return nil, fmt.Errorf("%w: ingredient %q has invalid quantity %v", ErrInvalidInput, rawName, ing.Quantity)
 			}
 
-			normName := ingredient.Normalize(rawName)
 			if isStaple(rawName, normName, staples) {
 				continue
 			}
 
-			u := NormalizeUnit(ing.Unit)
+			u := normalizeUnit(ing.Unit)
 			key := mergeKey{
 				name:   normName,
 				family: u.family,
@@ -218,8 +185,8 @@ func Build(householdID, week string, recipes []RecipeInput, opts BuildOptions) (
 
 			acc.baseQty += ing.Quantity * u.toBase
 
-			srcKey := src.RecipeID + "\x00" + src.Night + "\x00" + src.DinnerTitle
 			if src.RecipeID != "" || src.Night != "" || src.DinnerTitle != "" {
+				srcKey := src.RecipeID + "\x00" + src.Night + "\x00" + src.DinnerTitle
 				if _, dup := acc.seenSources[srcKey]; !dup {
 					acc.seenSources[srcKey] = struct{}{}
 					acc.sources = append(acc.sources, src)
@@ -248,6 +215,7 @@ func Build(householdID, week string, recipes []RecipeInput, opts BuildOptions) (
 			Name:     acc.displayName,
 			Quantity: roundQty(qty),
 			Unit:     unit,
+			Origin:   ItemGenerated,
 			Sources:  acc.sources,
 		})
 	}
@@ -256,6 +224,7 @@ func Build(householdID, week string, recipes []RecipeInput, opts BuildOptions) (
 		ID:          uuid.NewString(),
 		HouseholdID: householdID,
 		Week:        week,
+		Status:      ListOpen,
 		Items:       items,
 	}, nil
 }
@@ -263,28 +232,28 @@ func Build(householdID, week string, recipes []RecipeInput, opts BuildOptions) (
 func formatQuantityAndUnit(acc *accumulator) (float64, string) {
 	switch acc.family {
 	case unitFamilyMass:
-		if acc.baseQty >= 1000 {
-			return acc.baseQty / 1000, "kg"
-		}
 		if !acc.mixedUnits && acc.singleUnit != "" && acc.singleUnit != "g" && acc.singleUnit != "kg" {
-			// Preserve single non-g unit (e.g. oz, lb, mg) when not mixed.
+			// Preserve single non-metric-gram unit (e.g. lb, oz, mg) when all inputs used it.
 			u := unitTable[strings.ToLower(acc.singleUnit)]
 			if u.toBase > 0 {
 				return acc.baseQty / u.toBase, acc.singleUnit
 			}
 		}
+		if acc.baseQty >= 1000 {
+			return acc.baseQty / 1000, "kg"
+		}
 		return acc.baseQty, "g"
 
 	case unitFamilyVolume:
-		if acc.baseQty >= 1000 {
-			return acc.baseQty / 1000, "L"
-		}
 		if !acc.mixedUnits && acc.singleUnit != "" && acc.singleUnit != "ml" && acc.singleUnit != "L" {
 			// Preserve single culinary unit (e.g. tsp, tbsp, cup) when all inputs used it.
 			u := unitTable[strings.ToLower(acc.singleUnit)]
 			if u.toBase > 0 {
 				return acc.baseQty / u.toBase, acc.singleUnit
 			}
+		}
+		if acc.baseQty >= 1000 {
+			return acc.baseQty / 1000, "L"
 		}
 		return acc.baseQty, "ml"
 
@@ -320,11 +289,12 @@ func isStaple(rawName, normName string, staples map[string]struct{}) bool {
 	return ok
 }
 
-// AddOneOffItem appends a manual one-off item to the list. If quantity <= 0, it
-// defaults to 1. Returns the created item.
+// AddOneOffItem appends a manual one-off item to the list. A quantity of 0
+// defaults to 1; negative, NaN, or infinite quantities return ErrInvalidInput.
+// Returns the created item.
 func (l *List) AddOneOffItem(name string, quantity float64, unit string) (Item, error) {
 	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
+	if trimmed == "" || ingredient.Normalize(trimmed) == "" {
 		return Item{}, fmt.Errorf("%w: item name is required", ErrInvalidInput)
 	}
 	if math.IsNaN(quantity) || math.IsInf(quantity, 0) || quantity < 0 {
@@ -333,13 +303,13 @@ func (l *List) AddOneOffItem(name string, quantity float64, unit string) (Item, 
 	if quantity == 0 {
 		quantity = 1
 	}
-	u := NormalizeUnit(unit)
+	u := normalizeUnit(unit)
 	item := Item{
 		ID:       uuid.NewString(),
 		Name:     trimmed,
 		Quantity: roundQty(quantity),
 		Unit:     u.canonical,
-		OneOff:   true,
+		Origin:   ItemManual,
 	}
 	l.Items = append(l.Items, item)
 	return item, nil
@@ -388,7 +358,7 @@ func NewMemoryStore() *MemoryStore {
 }
 
 func storeKey(householdID, week string) string {
-	return householdID + "\x00" + week
+	return strings.TrimSpace(householdID) + "\x00" + strings.TrimSpace(week)
 }
 
 func cloneList(l *List) *List {
@@ -397,7 +367,7 @@ func cloneList(l *List) *List {
 	for i, it := range l.Items {
 		itCopy := it
 		if len(it.Sources) > 0 {
-			itCopy.Sources = append([]RecipeSource(nil), it.Sources...)
+			itCopy.Sources = append([]RecipeReference(nil), it.Sources...)
 		}
 		cp.Items[i] = itCopy
 	}
@@ -406,12 +376,18 @@ func cloneList(l *List) *List {
 
 // Save stores or replaces the shopping list for its household and week.
 func (s *MemoryStore) Save(list *List) error {
-	if list == nil || strings.TrimSpace(list.HouseholdID) == "" || strings.TrimSpace(list.Week) == "" {
+	if list == nil {
+		return fmt.Errorf("%w: list is nil", ErrInvalidInput)
+	}
+	cp := cloneList(list)
+	cp.HouseholdID = strings.TrimSpace(cp.HouseholdID)
+	cp.Week = strings.TrimSpace(cp.Week)
+	if cp.HouseholdID == "" || cp.Week == "" {
 		return fmt.Errorf("%w: list requires household ID and week", ErrInvalidInput)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lists[storeKey(list.HouseholdID, list.Week)] = cloneList(list)
+	s.lists[storeKey(cp.HouseholdID, cp.Week)] = cp
 	return nil
 }
 
