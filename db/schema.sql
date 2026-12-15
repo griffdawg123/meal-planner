@@ -448,4 +448,94 @@ CREATE TABLE IF NOT EXISTS recipe_tag (
         ON DELETE CASCADE
 ) WITHOUT ROWID;
 
+-- A household's web chat thread, read back in insertion (rowid) order.
+-- created_at is an RFC 3339 UTC timestamp with nanoseconds, as the API returns it.
+CREATE TABLE IF NOT EXISTS web_chat_message (
+    id           TEXT PRIMARY KEY
+                      CHECK (id <> ''),
+    household_id TEXT NOT NULL
+                      CHECK (household_id <> ''),
+    member_id    TEXT
+                      CHECK (member_id IS NULL OR member_id <> ''),
+    role         TEXT NOT NULL
+                      CHECK (role IN ('user', 'assistant')),
+    content      TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+                      CHECK (created_at <> ''),
+
+    FOREIGN KEY (household_id)
+        REFERENCES household (id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (member_id)
+        REFERENCES member (id)
+        ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS web_chat_message_household
+    ON web_chat_message (household_id);
+
+CREATE INDEX IF NOT EXISTS web_chat_message_member
+    ON web_chat_message (member_id);
+
+-- A household's weekly shopping lists. At most one is open at a time.
+CREATE TABLE IF NOT EXISTS shopping_list (
+    id           TEXT PRIMARY KEY
+                      CHECK (id <> ''),
+    household_id TEXT NOT NULL
+                      CHECK (household_id <> ''),
+    week         TEXT NOT NULL
+                      CHECK (typeof(week) = 'text' AND week IS date(week)),
+    status       TEXT NOT NULL
+                      CHECK (status IN ('open', 'archived')),
+    created_at   TEXT NOT NULL
+                      DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    UNIQUE (household_id, week),
+    FOREIGN KEY (household_id)
+        REFERENCES household (id)
+        ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS shopping_list_one_open
+    ON shopping_list (household_id) WHERE status = 'open';
+
+CREATE TABLE IF NOT EXISTS shopping_list_item (
+    list_id  TEXT NOT NULL
+                  CHECK (list_id <> ''),
+    position INTEGER NOT NULL
+                  CHECK (typeof(position) = 'integer' AND position >= 0),
+    id       TEXT NOT NULL UNIQUE
+                  CHECK (id <> ''),
+    name     TEXT NOT NULL
+                  CHECK (trim(name) <> ''),
+    quantity REAL NOT NULL
+                  CHECK (typeof(quantity) IN ('integer', 'real') AND quantity > 0),
+    unit     TEXT NOT NULL
+                  DEFAULT '',
+    checked  INTEGER NOT NULL
+                  CHECK (checked IN (0, 1)),
+    origin   TEXT NOT NULL
+                  CHECK (origin IN ('generated', 'manual')),
+
+    PRIMARY KEY (list_id, position),
+    FOREIGN KEY (list_id)
+        REFERENCES shopping_list (id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
+-- The draft plan a household last confirmed, as a fingerprint of its dinners,
+-- so confirming the same draft again is reported rather than repeated.
+CREATE TABLE IF NOT EXISTS confirmed_plan (
+    household_id TEXT NOT NULL PRIMARY KEY
+                      CHECK (household_id <> ''),
+    fingerprint  TEXT NOT NULL
+                      CHECK (fingerprint <> ''),
+    confirmed_at TEXT NOT NULL
+                      DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    FOREIGN KEY (household_id)
+        REFERENCES household (id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
 COMMIT;

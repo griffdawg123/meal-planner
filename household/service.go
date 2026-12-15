@@ -148,8 +148,9 @@ func (s *Service) CreateHousehold(ctx context.Context, name, timezone, creatorNa
 }
 
 // DeleteHousehold permanently removes a household and all of its data, including members,
-// preferences, staples, away nights, draft dinners, model provider configuration, and linked
-// web/Telegram identities, sessions, magic links, and link codes.
+// preferences, staples, away nights, draft dinners, confirmed plans, shopping lists, web chat
+// history, model provider configuration, and linked web/Telegram identities, sessions, magic
+// links, and link codes.
 func (s *Service) DeleteHousehold(ctx context.Context, householdID string) error {
 	tx, err := s.database.BeginTx(ctx, nil)
 	if err != nil {

@@ -135,18 +135,18 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.S
 	events := &household.DraftPlanEvents{}
 	planner := household.NewPlanner(households, events)
 
-	responder := web.NewHouseholdResponder(households, planner, recipes).
+	responder := web.NewHouseholdResponder(database, households, planner, recipes).
 		WithProviderConfigs(providerConfigs)
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
+		Database:        database,
 		ProviderConfigs: providerConfigs,
 		MagicLinkSender: magicLinkSender,
 		Responder:       responder,
 	})
-	events.Subscribe(func(_ context.Context, event household.DraftPlanCreated) error {
-		server.PostAssistantMessage(event.HouseholdID, web.FormatDraftPlan(event.Dinners))
-		return nil
+	events.Subscribe(func(ctx context.Context, event household.DraftPlanCreated) error {
+		return server.PostAssistantMessage(ctx, event.HouseholdID, web.FormatDraftPlan(event.Dinners))
 	})
 	return server, nil
 }

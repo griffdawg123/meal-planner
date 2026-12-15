@@ -1431,3 +1431,127 @@ func TestApplySchemaUpgradesModelProviderOptionalAPIKeyRef(t *testing.T) {
 		t.Fatal("expected CHECK constraint error for custom provider with raw secret")
 	}
 }
+
+func TestApplySchemaUpgradesChatAndShoppingListTables(t *testing.T) {
+	// The fixture is the schema as released before chat history, shopping lists, and confirmed
+	// plans were stored, so existing databases must gain those tables when the schema is
+	// reapplied, and their existing data must survive.
+	legacySchema, err := os.ReadFile("testdata/schema_before_chat_and_shopping_list.sql")
+	if err != nil {
+		t.Fatalf("read legacy schema: %v", err)
+	}
+	database := openTestDatabase(t)
+	if _, err := database.Exec(string(legacySchema)); err != nil {
+		t.Fatalf("apply legacy schema: %v", err)
+	}
+	if _, err := database.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatalf("enable foreign keys: %v", err)
+	}
+	insertHousehold(t, database, "household-1", "member-1")
+	insertHousehold(t, database, "household-2", "member-2")
+
+	if err := mealdb.ApplySchema(context.Background(), database); err != nil {
+		t.Fatalf("upgrade schema: %v", err)
+	}
+
+	for _, hh := range []struct{ household, member string }{{"household-1", "member-1"}, {"household-2", "member-2"}} {
+		for _, statement := range []struct {
+			sql  string
+			args []any
+		}{
+			{`INSERT INTO web_chat_message (id, household_id, member_id, role, content, created_at) VALUES (?, ?, ?, 'user', 'add milk', '2026-04-20T10:00:00.123456789Z')`,
+				[]any{"msg-" + hh.household, hh.household, hh.member}},
+			{`INSERT INTO web_chat_message (id, household_id, member_id, role, content, created_at) VALUES (?, ?, NULL, 'assistant', 'Added', '2026-04-20T10:00:00.2Z')`,
+				[]any{"reply-" + hh.household, hh.household}},
+			{`INSERT INTO shopping_list (id, household_id, week, status) VALUES (?, ?, '2026-04-20', 'open')`,
+				[]any{"list-" + hh.household, hh.household}},
+			{`INSERT INTO shopping_list_item (list_id, position, id, name, quantity, unit, checked, origin) VALUES (?, 0, ?, 'milk', 2.5, 'L', 1, 'manual')`,
+				[]any{"list-" + hh.household, "item-" + hh.household}},
+			{`INSERT INTO confirmed_plan (household_id, fingerprint) VALUES (?, 'abc')`,
+				[]any{hh.household}},
+		} {
+			if _, err := database.Exec(statement.sql, statement.args...); err != nil {
+				t.Fatalf("%s: %v", statement.sql, err)
+			}
+		}
+	}
+
+	// Reapplying the upgraded schema keeps the new rows.
+	if err := mealdb.ApplySchema(context.Background(), database); err != nil {
+		t.Fatalf("reapply schema: %v", err)
+	}
+	countRows := func(table, household string) int {
+		t.Helper()
+		query := `SELECT count(*) FROM ` + table + ` WHERE household_id = ?`
+		if table == "shopping_list_item" {
+			query = `SELECT count(*) FROM shopping_list_item i JOIN shopping_list l ON l.id = i.list_id WHERE l.household_id = ?`
+		}
+		var n int
+		if err := database.QueryRow(query, household).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		return n
+	}
+	want := map[string]int{"web_chat_message": 2, "shopping_list": 1, "shopping_list_item": 1, "confirmed_plan": 1}
+	for table, n := range want {
+		if got := countRows(table, "household-1"); got != n {
+			t.Errorf("%s rows after reapply: got %d, want %d", table, got, n)
+		}
+	}
+
+	if _, err := database.Exec(`DELETE FROM household WHERE id = 'household-1'`); err != nil {
+		t.Fatalf("delete household: %v", err)
+	}
+	for table, n := range want {
+		if got := countRows(table, "household-1"); got != 0 {
+			t.Errorf("%s rows for deleted household: got %d, want 0", table, got)
+		}
+		if got := countRows(table, "household-2"); got != n {
+			t.Errorf("%s rows for other household: got %d, want %d", table, got, n)
+		}
+	}
+	var orphanItems int
+	if err := database.QueryRow(`SELECT count(*) FROM shopping_list_item WHERE list_id = 'list-household-1'`).Scan(&orphanItems); err != nil {
+		t.Fatalf("count orphan items: %v", err)
+	}
+	if orphanItems != 0 {
+		t.Errorf("items of deleted list: got %d, want 0", orphanItems)
+	}
+}
+
+func TestShoppingListSchema(t *testing.T) {
+	database := newTestDatabase(t)
+	if _, err := database.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatalf("enable foreign keys: %v", err)
+	}
+	insertHousehold(t, database, "household-1", "member-1")
+	if _, err := database.Exec(`INSERT INTO shopping_list (id, household_id, week, status) VALUES ('list-1', 'household-1', '2026-04-20', 'open')`); err != nil {
+		t.Fatalf("insert list: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"second open list for a household", `INSERT INTO shopping_list (id, household_id, week, status) VALUES ('list-2', 'household-1', '2026-04-27', 'open')`},
+		{"list for an unknown household", `INSERT INTO shopping_list (id, household_id, week, status) VALUES ('list-3', 'nobody', '2026-04-20', 'open')`},
+		{"week that is not a date", `INSERT INTO shopping_list (id, household_id, week, status) VALUES ('list-4', 'household-1', '2026-02-30', 'archived')`},
+		{"unknown status", `INSERT INTO shopping_list (id, household_id, week, status) VALUES ('list-5', 'household-1', '2026-05-04', 'done')`},
+		{"non-positive quantity", `INSERT INTO shopping_list_item (list_id, position, id, name, quantity, checked, origin) VALUES ('list-1', 0, 'i1', 'milk', 0, 0, 'manual')`},
+		{"blank name", `INSERT INTO shopping_list_item (list_id, position, id, name, quantity, checked, origin) VALUES ('list-1', 0, 'i2', '', 1, 0, 'manual')`},
+		{"checked not a boolean", `INSERT INTO shopping_list_item (list_id, position, id, name, quantity, checked, origin) VALUES ('list-1', 0, 'i3', 'milk', 1, 2, 'manual')`},
+		{"unknown origin", `INSERT INTO shopping_list_item (list_id, position, id, name, quantity, checked, origin) VALUES ('list-1', 0, 'i4', 'milk', 1, 0, 'magic')`},
+		{"item on an unknown list", `INSERT INTO shopping_list_item (list_id, position, id, name, quantity, checked, origin) VALUES ('nope', 0, 'i5', 'milk', 1, 0, 'manual')`},
+		{"chat message with unknown role", `INSERT INTO web_chat_message (id, household_id, role, content, created_at) VALUES ('m1', 'household-1', 'system', 'x', '2026-04-20T10:00:00Z')`},
+		{"chat message for an unknown household", `INSERT INTO web_chat_message (id, household_id, role, content, created_at) VALUES ('m2', 'nobody', 'user', 'x', '2026-04-20T10:00:00Z')`},
+	} {
+		if _, err := database.Exec(tc.sql); err == nil {
+			t.Errorf("%s: got nil error, want error", tc.name)
+		}
+	}
+
+	// A second, archived list for the same household is allowed.
+	if _, err := database.Exec(`INSERT INTO shopping_list (id, household_id, week, status) VALUES ('list-old', 'household-1', '2026-04-13', 'archived')`); err != nil {
+		t.Errorf("insert archived list: %v", err)
+	}
+}

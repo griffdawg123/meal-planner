@@ -50,6 +50,7 @@ func newTestEnv(t *testing.T, responder web.ChatResponder) *testEnv {
 	env.server = web.NewServer(web.Config{
 		Auth:       env.auth,
 		Households: env.households,
+		Database:   database,
 		MagicLinkSender: web.MagicLinkSenderFunc(func(_ context.Context, email, verifyURL string) error {
 			env.sentLinks[email] = verifyURL
 			return nil

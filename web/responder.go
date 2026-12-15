@@ -2,6 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -27,8 +30,10 @@ var datePattern = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}\b`)
 type ProviderResolver func(ctx context.Context, householdID string) (llm.Provider, error)
 
 // HouseholdResponder connects web chat messages to real household, planning, recipe, and
-// shopping-list operations, scoped to the authenticated principal's household.
+// shopping-list operations, scoped to the authenticated principal's household. Shopping lists and
+// confirmed plans are stored in the database, so they survive restarts.
 type HouseholdResponder struct {
+	database        *sql.DB
 	households      *household.Service
 	planner         *household.Planner
 	recipes         *recipe.Service
@@ -36,20 +41,20 @@ type HouseholdResponder struct {
 	providerConfigs *llm.ProviderConfigs
 	now             func() time.Time
 
-	mu             sync.RWMutex
-	lists          map[string]*shoppinglist.List
-	confirmedPlans map[string]string
+	// mu serializes shopping-list read-modify-write transactions, so concurrent chat requests
+	// neither lose each other's changes nor fail with SQLITE_BUSY.
+	mu sync.Mutex
 }
 
-// NewHouseholdResponder returns a ChatResponder backed by households, planner, and recipes.
-func NewHouseholdResponder(households *household.Service, planner *household.Planner, recipes *recipe.Service) *HouseholdResponder {
+// NewHouseholdResponder returns a ChatResponder backed by households, planner, and recipes, which
+// stores shopping lists and confirmed plans in database.
+func NewHouseholdResponder(database *sql.DB, households *household.Service, planner *household.Planner, recipes *recipe.Service) *HouseholdResponder {
 	return &HouseholdResponder{
-		households:     households,
-		planner:        planner,
-		recipes:        recipes,
-		now:            time.Now,
-		lists:          make(map[string]*shoppinglist.List),
-		confirmedPlans: make(map[string]string),
+		database:   database,
+		households: households,
+		planner:    planner,
+		recipes:    recipes,
+		now:        time.Now,
 	}
 }
 
@@ -147,7 +152,7 @@ func (r *HouseholdResponder) Respond(ctx context.Context, principal auth.Princip
 		return r.handleViewRecipe(ctx, principal, normalized)
 
 	case isViewShoppingListCommand(lower):
-		return r.handleViewShoppingList(principal), nil
+		return r.handleViewShoppingList(ctx, principal), nil
 
 	case isClearCheckedShoppingListCommand(lower):
 		return r.handleClearCheckedShoppingList(ctx, principal)
@@ -156,10 +161,10 @@ func (r *HouseholdResponder) Respond(ctx context.Context, principal auth.Princip
 		return r.handleClearShoppingList(ctx, principal)
 
 	case isCheckOffItemCommand(lower):
-		return r.handleCheckOffItem(principal, normalized), nil
+		return r.handleCheckOffItem(ctx, principal, normalized), nil
 
 	case isAddShoppingItemCommand(lower):
-		return r.handleAddShoppingItem(principal, normalized), nil
+		return r.handleAddShoppingItem(ctx, principal, normalized), nil
 
 	default:
 		if reply, handled := r.tryLLMFallback(ctx, principal, normalized); handled {
@@ -486,10 +491,14 @@ func (r *HouseholdResponder) handleConfirmPlan(ctx context.Context, principal au
 	}
 
 	fp := draftPlanFingerprint(dinners)
-	r.mu.RLock()
-	alreadyConfirmed := r.confirmedPlans[principal.HouseholdID] == fp
-	r.mu.RUnlock()
-	if alreadyConfirmed {
+	var confirmed string
+	err = r.database.QueryRowContext(ctx,
+		`SELECT fingerprint FROM confirmed_plan WHERE household_id = ?`, principal.HouseholdID,
+	).Scan(&confirmed)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return formatStorageError("read confirmed plan", err), nil
+	}
+	if confirmed == fp {
 		return "The current draft plan is already confirmed.", nil
 	}
 
@@ -497,9 +506,13 @@ func (r *HouseholdResponder) handleConfirmPlan(ctx context.Context, principal au
 		return formatHouseholdError(err), nil
 	}
 
-	r.mu.Lock()
-	r.confirmedPlans[principal.HouseholdID] = fp
-	r.mu.Unlock()
+	if _, err := r.database.ExecContext(ctx, `
+		INSERT INTO confirmed_plan (household_id, fingerprint) VALUES (?, ?)
+		ON CONFLICT (household_id) DO UPDATE
+		SET fingerprint = excluded.fingerprint, confirmed_at = excluded.confirmed_at
+	`, principal.HouseholdID, fp); err != nil {
+		return formatStorageError("save confirmed plan", err), nil
+	}
 
 	return "Thanks, the plan is confirmed. I'll let everyone know when the recipes and shopping list are ready.", nil
 }
@@ -514,7 +527,8 @@ func draftPlanFingerprint(dinners []household.DraftDinner) string {
 		b.WriteString(d.Description)
 		b.WriteByte('\n')
 	}
-	return b.String()
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
 func (r *HouseholdResponder) handleListRecipes(ctx context.Context, principal auth.Principal) (string, error) {
@@ -595,14 +609,15 @@ func (r *HouseholdResponder) handleViewRecipe(ctx context.Context, principal aut
 	return b.String(), nil
 }
 
-func (r *HouseholdResponder) handleViewShoppingList(principal auth.Principal) string {
-	r.mu.RLock()
-	list := r.lists[principal.HouseholdID]
+func (r *HouseholdResponder) handleViewShoppingList(ctx context.Context, principal auth.Principal) string {
+	list, err := loadOpenList(ctx, r.database, principal.HouseholdID)
+	if err != nil {
+		return formatStorageError("load shopping list", err)
+	}
 	var items []shoppinglist.Item
 	if list != nil {
-		items = append(items, list.Items...)
+		items = list.Items
 	}
-	r.mu.RUnlock()
 
 	if len(items) == 0 {
 		return "Your shopping list is empty."
@@ -632,7 +647,7 @@ func (r *HouseholdResponder) handleViewShoppingList(principal auth.Principal) st
 	return b.String()
 }
 
-func (r *HouseholdResponder) handleAddShoppingItem(principal auth.Principal, message string) string {
+func (r *HouseholdResponder) handleAddShoppingItem(ctx context.Context, principal auth.Principal, message string) string {
 	name := stripCommandPrefix(message, []string{
 		"shopping list add ",
 		"add to the shopping list ",
@@ -666,20 +681,26 @@ func (r *HouseholdResponder) handleAddShoppingItem(principal auth.Principal, mes
 		return "That shopping list item isn't valid, so nothing was added."
 	}
 
-	r.mu.Lock()
-	list := r.lists[principal.HouseholdID]
-	if list == nil {
-		list = &shoppinglist.List{
-			ID:          uuid.NewString(),
-			HouseholdID: principal.HouseholdID,
-			Week:        r.currentTime().UTC().Format("2006-01-02"),
-			Status:      shoppinglist.ListOpen,
+	var (
+		result shoppinglist.Item
+		merged bool
+	)
+	err := r.updateOpenList(ctx, principal.HouseholdID, func(list *shoppinglist.List) *shoppinglist.List {
+		if list == nil {
+			list = &shoppinglist.List{
+				ID:          uuid.NewString(),
+				HouseholdID: principal.HouseholdID,
+				Week:        r.currentTime().UTC().Format("2006-01-02"),
+				Status:      shoppinglist.ListOpen,
+			}
 		}
-		r.lists[principal.HouseholdID] = list
+		var updated shoppinglist.List
+		updated, result, merged = list.AddItem(item)
+		return &updated
+	})
+	if err != nil {
+		return formatStorageError("add shopping list item", err)
 	}
-	updated, result, merged := list.AddItem(item)
-	*list = updated
-	r.mu.Unlock()
 
 	if merged && result.Quantity > 1 {
 		return fmt.Sprintf("Updated %q on your shopping list (quantity: %s).", result.Name, formatQuantity(result.Quantity))
@@ -687,7 +708,7 @@ func (r *HouseholdResponder) handleAddShoppingItem(principal auth.Principal, mes
 	return fmt.Sprintf("Added %q to your shopping list.", result.Name)
 }
 
-func (r *HouseholdResponder) handleCheckOffItem(principal auth.Principal, message string) string {
+func (r *HouseholdResponder) handleCheckOffItem(ctx context.Context, principal auth.Principal, message string) string {
 	name := stripCommandPrefix(message, []string{
 		"shopping list check off ",
 		"shopping list check ",
@@ -702,17 +723,26 @@ func (r *HouseholdResponder) handleCheckOffItem(principal auth.Principal, messag
 		return "Please tell me which item to check off, for example: check dishwashing liquid"
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	list := r.lists[principal.HouseholdID]
-	if list == nil {
-		return fmt.Sprintf("I couldn't find %q on your shopping list.", name)
+	var (
+		matched shoppinglist.Item
+		result  = shoppinglist.CheckNotFound
+	)
+	err := r.updateOpenList(ctx, principal.HouseholdID, func(list *shoppinglist.List) *shoppinglist.List {
+		if list == nil {
+			return nil
+		}
+		var updated shoppinglist.List
+		updated, matched, result = list.CheckOff(name)
+		if result != shoppinglist.CheckChecked {
+			return nil
+		}
+		return &updated
+	})
+	if err != nil {
+		return formatStorageError("check off shopping list item", err)
 	}
-	updated, matched, result := list.CheckOff(name)
 	switch result {
 	case shoppinglist.CheckChecked:
-		*list = updated
 		return fmt.Sprintf("Checked off %q on your shopping list.", matched.Name)
 	case shoppinglist.CheckAlreadyChecked:
 		return fmt.Sprintf("%q is already checked off on your shopping list.", matched.Name)
@@ -726,14 +756,21 @@ func (r *HouseholdResponder) handleClearShoppingList(ctx context.Context, princi
 		return formatHouseholdError(err), nil
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	list := r.lists[principal.HouseholdID]
-	if list == nil || len(list.Items) == 0 {
+	cleared := false
+	err := r.updateOpenList(ctx, principal.HouseholdID, func(list *shoppinglist.List) *shoppinglist.List {
+		if list == nil || len(list.Items) == 0 {
+			return nil
+		}
+		cleared = true
+		updated := list.Clear()
+		return &updated
+	})
+	if err != nil {
+		return formatStorageError("clear shopping list", err), nil
+	}
+	if !cleared {
 		return "Your shopping list is already empty.", nil
 	}
-	*list = list.Clear()
 	return "Cleared your shopping list.", nil
 }
 
@@ -742,19 +779,113 @@ func (r *HouseholdResponder) handleClearCheckedShoppingList(ctx context.Context,
 		return formatHouseholdError(err), nil
 	}
 
+	cleared := false
+	err := r.updateOpenList(ctx, principal.HouseholdID, func(list *shoppinglist.List) *shoppinglist.List {
+		if list == nil {
+			return nil
+		}
+		updated := list.ClearChecked()
+		if len(updated.Items) == len(list.Items) {
+			return nil
+		}
+		cleared = true
+		return &updated
+	})
+	if err != nil {
+		return formatStorageError("clear checked shopping list items", err), nil
+	}
+	if !cleared {
+		return "There are no checked items on your shopping list.", nil
+	}
+	return "Cleared checked items from your shopping list.", nil
+}
+
+// queryer is satisfied by both *sql.DB and *sql.Tx.
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// loadOpenList returns householdID's open shopping list with its items in order, or nil when the
+// household has none.
+func loadOpenList(ctx context.Context, q queryer, householdID string) (*shoppinglist.List, error) {
+	list := shoppinglist.List{HouseholdID: householdID}
+	err := q.QueryRowContext(ctx, `
+		SELECT id, week, status FROM shopping_list WHERE household_id = ? AND status = 'open'
+	`, householdID).Scan(&list.ID, &list.Week, &list.Status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := q.QueryContext(ctx, `
+		SELECT id, name, quantity, unit, checked, origin
+		FROM shopping_list_item WHERE list_id = ? ORDER BY position
+	`, list.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item shoppinglist.Item
+		if err := rows.Scan(&item.ID, &item.Name, &item.Quantity, &item.Unit, &item.Checked, &item.Origin); err != nil {
+			return nil, err
+		}
+		list.Items = append(list.Items, item)
+	}
+	return &list, rows.Err()
+}
+
+// updateOpenList passes householdID's open shopping list (nil when it has none) to change and, in
+// the same transaction, stores the list change returns. When change returns nil, nothing is
+// written.
+func (r *HouseholdResponder) updateOpenList(ctx context.Context, householdID string, change func(*shoppinglist.List) *shoppinglist.List) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	list := r.lists[principal.HouseholdID]
-	if list == nil || len(list.Items) == 0 {
-		return "There are no checked items on your shopping list.", nil
+	tx, err := r.database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	cleared := list.ClearChecked()
-	if len(cleared.Items) == len(list.Items) {
-		return "There are no checked items on your shopping list.", nil
+	defer func() { _ = tx.Rollback() }()
+
+	list, err := loadOpenList(ctx, tx, householdID)
+	if err != nil {
+		return err
 	}
-	*list = cleared
-	return "Cleared checked items from your shopping list.", nil
+	updated := change(list)
+	if updated == nil {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO shopping_list (id, household_id, week, status) VALUES (?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET week = excluded.week, status = excluded.status
+	`, updated.ID, householdID, updated.Week, updated.Status); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM shopping_list_item WHERE list_id = ?`, updated.ID); err != nil {
+		return err
+	}
+	for i, item := range updated.Items {
+		if len(item.Sources) > 0 {
+			return fmt.Errorf("%w: storing recipe sources of item %q is not supported", shoppinglist.ErrInvalidInput, item.Name)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO shopping_list_item (list_id, position, id, name, quantity, unit, checked, origin)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, updated.ID, i, item.ID, item.Name, item.Quantity, item.Unit, item.Checked, item.Origin); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func formatStorageError(action string, err error) string {
+	log.Printf("web: %s: %v", action, err)
+	return "Sorry, something went wrong on my end. Please try again later."
 }
 
 var shoppingListAddSuffixes = []string{
