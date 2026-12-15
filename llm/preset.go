@@ -28,11 +28,20 @@ var OpenAIPreset = ProviderPreset{
 	AuthStyle: AuthBearer,
 }
 
+// OpenRouterPreset configures the OpenRouter API with its standard base URL and bearer token auth.
+var OpenRouterPreset = ProviderPreset{
+	Name:      "openrouter",
+	BaseURL:   "https://openrouter.ai/api/v1",
+	AuthStyle: AuthBearer,
+}
+
 // Preset returns the built-in provider preset with the given name (case-insensitive).
 func Preset(name string) (ProviderPreset, bool) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case OpenAIPreset.Name:
 		return OpenAIPreset, true
+	case OpenRouterPreset.Name:
+		return OpenRouterPreset, true
 	default:
 		return ProviderPreset{}, false
 	}
