@@ -253,6 +253,19 @@ func (s *Service) ResolveSession(ctx context.Context, token string) (Principal, 
 	return principal, nil
 }
 
+// RevokeSession deletes the web session identified by token, if it exists.
+func (s *Service) RevokeSession(ctx context.Context, token string) error {
+	if token == "" {
+		return nil
+	}
+	if _, err := s.database.ExecContext(ctx, `
+		DELETE FROM web_session WHERE token_hash = ?
+	`, hashToken(token)); err != nil {
+		return fmt.Errorf("%w: revoke session: %v", ErrInternal, err)
+	}
+	return nil
+}
+
 // isConstraintViolation reports whether err is any SQLite constraint failure (primary key, unique,
 // check, ...). The primary result code is the low byte of the extended code.
 func isConstraintViolation(err error) bool {

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Meal Planner</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <section id="signin-view" class="signin-view hidden" aria-label="Sign in">
+      <div class="signin-card">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">MP</span>
+          <div>
+            <h1>Meal Planner</h1>
+            <p class="subtitle">Sign in with a magic link to open your household chat.</p>
+          </div>
+        </div>
+        <form id="signin-form" class="signin-form" novalidate>
+          <label for="email-input">Email address</label>
+          <input
+            id="email-input"
+            name="email"
+            type="email"
+            autocomplete="email"
+            placeholder="you@example.com"
+            required
+          >
+          <button id="signin-submit" type="submit" class="btn-primary">Send magic link</button>
+          <p id="signin-feedback" class="feedback" role="status" aria-live="polite"></p>
+        </form>
+      </div>
+    </section>
+
+    <section id="chat-view" class="chat-view hidden" aria-label="Chat">
+      <header class="chat-header">
+        <div class="header-title">
+          <span class="brand-mark brand-mark-sm" aria-hidden="true">MP</span>
+          <div>
+            <h1>Meal Planner</h1>
+            <span class="status-dot">Household chat</span>
+          </div>
+        </div>
+        <button id="logout-btn" type="button" class="btn-secondary">Sign out</button>
+      </header>
+
+      <main id="message-list" class="message-list" aria-live="polite">
+        <div id="empty-state" class="empty-state">
+          <p>No messages yet. Say hello to start planning your meals.</p>
+        </div>
+      </main>
+
+      <form id="chat-form" class="chat-composer" autocomplete="off">
+        <label for="chat-input" class="sr-only">Message</label>
+        <input
+          id="chat-input"
+          name="message"
+          type="text"
+          placeholder="Message Meal Planner..."
+          required
+        >
+        <button id="chat-submit" type="submit" class="btn-primary">Send</button>
+      </form>
+    </section>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

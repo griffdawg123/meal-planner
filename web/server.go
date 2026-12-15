@@ -1,0 +1,368 @@
+// Package web serves the hosted web chat UI and magic-link authentication endpoints.
+package web
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/griffdawg123/meal-planner/auth"
+)
+
+// SessionCookieName is the HTTP cookie that carries the authenticated web session token.
+const SessionCookieName = "meal_planner_session"
+
+const maxRequestBodyBytes = 64 * 1024
+
+//go:embed static/*
+var staticFiles embed.FS
+
+// MagicLinkSender delivers a magic-link sign-in URL to the requesting email address.
+type MagicLinkSender interface {
+	SendMagicLink(ctx context.Context, email, verifyURL string) error
+}
+
+// MagicLinkSenderFunc adapts a function to MagicLinkSender.
+type MagicLinkSenderFunc func(ctx context.Context, email, verifyURL string) error
+
+// SendMagicLink calls f.
+func (f MagicLinkSenderFunc) SendMagicLink(ctx context.Context, email, verifyURL string) error {
+	return f(ctx, email, verifyURL)
+}
+
+// ChatResponder produces an assistant reply for an authenticated chat message.
+type ChatResponder interface {
+	Respond(ctx context.Context, principal auth.Principal, message string) (string, error)
+}
+
+// ChatResponderFunc adapts a function to ChatResponder.
+type ChatResponderFunc func(ctx context.Context, principal auth.Principal, message string) (string, error)
+
+// Respond calls f.
+func (f ChatResponderFunc) Respond(ctx context.Context, principal auth.Principal, message string) (string, error) {
+	return f(ctx, principal, message)
+}
+
+// Message is a single entry in a household's web chat thread.
+type Message struct {
+	ID          string    `json:"id"`
+	HouseholdID string    `json:"household_id"`
+	MemberID    string    `json:"member_id,omitempty"`
+	Role        string    `json:"role"`
+	Content     string    `json:"content"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// Config configures a web Server.
+type Config struct {
+	// Auth provides magic-link and session verification. Required.
+	Auth *auth.Service
+	// MagicLinkSender delivers generated magic-link URLs. When nil, links are logged.
+	MagicLinkSender MagicLinkSender
+	// Responder generates assistant replies to chat messages. When nil, a default shell responder is used.
+	Responder ChatResponder
+	// BaseURL is the public origin used to construct magic-link verification URLs (e.g. "https://app.example.com").
+	// When empty, it is derived from the incoming request.
+	BaseURL string
+	// SecureCookies forces the Secure attribute on session cookies even over plain HTTP.
+	SecureCookies bool
+}
+
+// Server handles HTTP requests for the web chat UI and magic-link authentication.
+type Server struct {
+	auth            *auth.Service
+	magicLinkSender MagicLinkSender
+	responder       ChatResponder
+	baseURL         string
+	secureCookies   bool
+	mux             *http.ServeMux
+
+	mu       sync.RWMutex
+	messages map[string][]Message
+}
+
+// NewServer creates a Server configured with cfg.
+func NewServer(cfg Config) *Server {
+	responder := cfg.Responder
+	if responder == nil {
+		responder = ChatResponderFunc(func(_ context.Context, _ auth.Principal, message string) (string, error) {
+			return "Received: " + message, nil
+		})
+	}
+
+	s := &Server{
+		auth:            cfg.Auth,
+		magicLinkSender: cfg.MagicLinkSender,
+		responder:       responder,
+		baseURL:         strings.TrimRight(cfg.BaseURL, "/"),
+		secureCookies:   cfg.SecureCookies,
+		mux:             http.NewServeMux(),
+		messages:        make(map[string][]Message),
+	}
+	s.routes()
+	return s
+}
+
+// ServeHTTP implements http.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) routes() {
+	staticFS, err := fs.Sub(staticFiles, "static")
+	if err != nil {
+		panic(err)
+	}
+
+	s.mux.HandleFunc("GET /{$}", s.handleIndex)
+	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(staticFS)))
+
+	s.mux.HandleFunc("POST /auth/magic-link", s.handleMagicLinkRequest)
+	s.mux.HandleFunc("GET /auth/verify", s.handleMagicLinkVerify)
+	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
+
+	s.mux.HandleFunc("GET /api/messages", s.handleListMessages)
+	s.mux.HandleFunc("POST /api/chat", s.handleChat)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	data, err := staticFiles.ReadFile("static/index.html")
+	if err != nil {
+		http.Error(w, "failed to load page", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleMagicLinkRequest(w http.ResponseWriter, r *http.Request) {
+	email, err := readEmailField(w, r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	token, err := s.auth.RequestMagicLink(r.Context(), email)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrInvalidInput):
+			writeJSONError(w, http.StatusBadRequest, "valid email is required")
+		case errors.Is(err, auth.ErrIdentityNotFound):
+			// Do not reveal whether an email address is linked to a household.
+			writeJSON(w, http.StatusOK, map[string]string{
+				"status":  "ok",
+				"message": "If that email is linked to a household, a sign-in link has been sent.",
+			})
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "could not create magic link")
+		}
+		return
+	}
+
+	verifyURL := s.buildVerifyURL(r, token)
+	if s.magicLinkSender != nil {
+		if err := s.magicLinkSender.SendMagicLink(r.Context(), email, verifyURL); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "could not deliver magic link")
+			return
+		}
+	} else {
+		log.Printf("web: magic link for %s: %s", email, verifyURL)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"message": "If that email is linked to a household, a sign-in link has been sent.",
+	})
+}
+
+func (s *Server) handleMagicLinkVerify(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	session, err := s.auth.VerifyMagicLink(r.Context(), token)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidMagicLink) {
+			writeJSONError(w, http.StatusUnauthorized, "invalid or expired magic link")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not verify magic link")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    session.Token,
+		Path:     "/",
+		Expires:  session.ExpiresAt,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isSecureRequest(r),
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(SessionCookieName); err == nil && cookie.Value != "" {
+		if err := s.auth.RevokeSession(r.Context(), cookie.Value); err != nil {
+			log.Printf("web: revoke session: %v", err)
+		}
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isSecureRequest(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+
+	s.mu.RLock()
+	stored := s.messages[principal.HouseholdID]
+	result := make([]Message, len(stored))
+	copy(result, stored)
+	s.mu.RUnlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": result,
+	})
+}
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	content := strings.TrimSpace(req.Message)
+	if content == "" {
+		writeJSONError(w, http.StatusBadRequest, "message is required")
+		return
+	}
+
+	replyText, err := s.responder.Respond(r.Context(), principal, content)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not generate reply")
+		return
+	}
+
+	now := time.Now().UTC()
+	userMsg := Message{
+		ID:          uuid.NewString(),
+		HouseholdID: principal.HouseholdID,
+		MemberID:    principal.MemberID,
+		Role:        "user",
+		Content:     content,
+		CreatedAt:   now,
+	}
+	assistantMsg := Message{
+		ID:          uuid.NewString(),
+		HouseholdID: principal.HouseholdID,
+		Role:        "assistant",
+		Content:     replyText,
+		CreatedAt:   time.Now().UTC(),
+	}
+
+	s.mu.Lock()
+	s.messages[principal.HouseholdID] = append(s.messages[principal.HouseholdID], userMsg, assistantMsg)
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"message": userMsg,
+		"reply":   assistantMsg,
+	})
+}
+
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return auth.Principal{}, false
+	}
+
+	principal, err := s.auth.ResolveSession(r.Context(), cookie.Value)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidSession) {
+			writeJSONError(w, http.StatusUnauthorized, "invalid or expired session")
+			return auth.Principal{}, false
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not resolve session")
+		return auth.Principal{}, false
+	}
+
+	return principal, true
+}
+
+func (s *Server) buildVerifyURL(r *http.Request, token string) string {
+	base := s.baseURL
+	if base == "" {
+		scheme := "http"
+		if s.isSecureRequest(r) {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
+	}
+	return base + "/auth/verify?token=" + url.QueryEscape(token)
+}
+
+func (s *Server) isSecureRequest(r *http.Request) bool {
+	if s.secureCookies || r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func readEmailField(w http.ResponseWriter, r *http.Request) (string, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+		if err := r.ParseForm(); err != nil {
+			return "", err
+		}
+		return r.FormValue("email"), nil
+	}
+	var payload struct {
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		return "", err
+	}
+	return payload.Email, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
