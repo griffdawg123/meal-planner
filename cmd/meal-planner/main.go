@@ -127,11 +127,11 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.S
 	} else {
 		deployment = &cfg
 	}
-	providerConfigs := llm.NewProviderConfigs(database, deployment)
 
 	authentication := auth.NewService(database)
 	households := household.NewService(database)
 	recipes := recipe.NewService(database)
+	providerConfigs := llm.NewProviderConfigs(database, deployment)
 	events := &household.DraftPlanEvents{}
 	planner := household.NewPlanner(households, events)
 
@@ -140,6 +140,7 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.S
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
+		ProviderConfigs: providerConfigs,
 		MagicLinkSender: magicLinkSender,
 		Responder:       responder,
 	})

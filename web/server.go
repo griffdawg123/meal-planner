@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/griffdawg123/meal-planner/auth"
 	"github.com/griffdawg123/meal-planner/household"
+	"github.com/griffdawg123/meal-planner/llm"
 )
 
 // SessionCookieName is the HTTP cookie that carries the authenticated web session token.
@@ -76,6 +77,8 @@ type Config struct {
 	Auth *auth.Service
 	// Households provides household registration and member management.
 	Households *household.Service
+	// ProviderConfigs stores per-household model provider settings and the optional deployment default.
+	ProviderConfigs *llm.ProviderConfigs
 	// MagicLinkSender delivers generated magic-link URLs. When nil, links are logged.
 	MagicLinkSender MagicLinkSender
 	// Responder generates assistant replies to chat messages. When nil, a default shell responder is used.
@@ -91,6 +94,7 @@ type Config struct {
 type Server struct {
 	auth            *auth.Service
 	households      *household.Service
+	providerConfigs *llm.ProviderConfigs
 	magicLinkSender MagicLinkSender
 	responder       ChatResponder
 	baseURL         string
@@ -113,6 +117,7 @@ func NewServer(cfg Config) *Server {
 	s := &Server{
 		auth:            cfg.Auth,
 		households:      cfg.Households,
+		providerConfigs: cfg.ProviderConfigs,
 		magicLinkSender: cfg.MagicLinkSender,
 		responder:       responder,
 		baseURL:         strings.TrimRight(cfg.BaseURL, "/"),
@@ -162,6 +167,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/chat", s.handleChat)
 	s.mux.HandleFunc("GET /api/members", s.handleListMembers)
 	s.mux.HandleFunc("POST /api/members", s.handleAddMember)
+	s.mux.HandleFunc("GET /api/provider", s.handleGetProvider)
+	s.mux.HandleFunc("PUT /api/provider", s.handlePutProvider)
+	s.mux.HandleFunc("DELETE /api/provider", s.handleDeleteProvider)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -537,6 +545,169 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		},
 		"message": "Member invited and sign-in link sent.",
 	})
+}
+
+type providerPresetResponse struct {
+	Name    string `json:"name"`
+	Label   string `json:"label"`
+	BaseURL string `json:"base_url"`
+}
+
+type providerResponse struct {
+	Configured bool                     `json:"configured"`
+	Source     string                   `json:"source"`
+	Provider   string                   `json:"provider,omitempty"`
+	BaseURL    string                   `json:"base_url,omitempty"`
+	Model      string                   `json:"model,omitempty"`
+	APIKeyRef  string                   `json:"api_key_ref,omitempty"`
+	Presets    []providerPresetResponse `json:"presets"`
+}
+
+var builtInProviderPresets = []providerPresetResponse{
+	{Name: llm.OpenAIPreset.Name, Label: "OpenAI", BaseURL: llm.OpenAIPreset.BaseURL},
+	{Name: llm.OpenRouterPreset.Name, Label: "OpenRouter", BaseURL: llm.OpenRouterPreset.BaseURL},
+	{Name: llm.AnthropicPreset.Name, Label: "Anthropic", BaseURL: llm.AnthropicPreset.BaseURL},
+	{Name: "custom", Label: "Custom (OpenAI-compatible)", BaseURL: ""},
+}
+
+func effectiveProviderName(cfg llm.ProviderConfig) string {
+	if cfg.Provider != "" {
+		return cfg.Provider
+	}
+	switch cfg.BaseURL {
+	case llm.OpenAIPreset.BaseURL:
+		return llm.OpenAIPreset.Name
+	case llm.OpenRouterPreset.BaseURL:
+		return llm.OpenRouterPreset.Name
+	case llm.AnthropicPreset.BaseURL:
+		return llm.AnthropicPreset.Name
+	default:
+		return "custom"
+	}
+}
+
+func providerStatusResponse(cfg llm.ProviderConfig, source llm.ProviderSource) providerResponse {
+	resp := providerResponse{
+		Source:  string(source),
+		Presets: builtInProviderPresets,
+	}
+	switch source {
+	case llm.ProviderSourceHousehold:
+		resp.Configured = true
+		resp.Provider = effectiveProviderName(cfg)
+		resp.BaseURL = cfg.BaseURL
+		resp.Model = cfg.Model
+		resp.APIKeyRef = string(cfg.APIKey)
+	case llm.ProviderSourceDeployment:
+		resp.Configured = true
+		resp.Provider = effectiveProviderName(cfg)
+		resp.BaseURL = cfg.BaseURL
+		resp.Model = cfg.Model
+		// Never expose deployment api_key_ref (operator env var name or file path) to household members.
+	}
+	return resp
+}
+
+func (s *Server) handleGetProvider(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.providerConfigs == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "model provider configuration is unavailable")
+		return
+	}
+
+	cfg, source, err := s.providerConfigs.LookupForHousehold(r.Context(), principal.HouseholdID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not load model provider")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, providerStatusResponse(cfg, source))
+}
+
+func (s *Server) handlePutProvider(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.providerConfigs == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "model provider configuration is unavailable")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		Provider  string `json:"provider"`
+		BaseURL   string `json:"base_url"`
+		Model     string `json:"model"`
+		APIKeyRef string `json:"api_key_ref"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	baseURL := strings.TrimSpace(req.BaseURL)
+	model := strings.TrimSpace(req.Model)
+	apiKeyRef := strings.TrimSpace(req.APIKeyRef)
+
+	if preset, ok := llm.Preset(provider); ok {
+		provider = preset.Name
+		if baseURL == "" {
+			baseURL = preset.BaseURL
+		}
+	} else if provider == "" {
+		provider = "custom"
+	}
+
+	cfg := llm.ProviderConfig{
+		Provider: provider,
+		BaseURL:  baseURL,
+		Model:    model,
+		APIKey:   llm.SecretRef(apiKeyRef),
+	}
+	if err := cfg.Validate(); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := s.providerConfigs.Save(r.Context(), principal.HouseholdID, cfg); err != nil {
+		if errors.Is(err, llm.ErrInvalidProviderConfig) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not save model provider")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, providerStatusResponse(cfg, llm.ProviderSourceHousehold))
+}
+
+func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.providerConfigs == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "model provider configuration is unavailable")
+		return
+	}
+
+	if err := s.providerConfigs.Delete(r.Context(), principal.HouseholdID); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not delete model provider")
+		return
+	}
+
+	cfg, source, err := s.providerConfigs.LookupForHousehold(r.Context(), principal.HouseholdID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not load model provider")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, providerStatusResponse(cfg, source))
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {

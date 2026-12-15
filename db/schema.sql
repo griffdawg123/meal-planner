@@ -313,11 +313,14 @@ CREATE TABLE IF NOT EXISTS draft_dinner (
         ON DELETE CASCADE
 ) WITHOUT ROWID;
 
--- A household's own OpenAI-compatible model provider, overriding the deployment's.
+-- A household's own model provider, overriding the deployment's.
 -- api_key_ref names where the API key is kept, never the key itself.
 CREATE TABLE IF NOT EXISTS model_provider (
     household_id TEXT NOT NULL PRIMARY KEY
                       CHECK (household_id <> ''),
+    provider     TEXT NOT NULL
+                      DEFAULT ''
+                      CHECK (provider IN ('', 'openai', 'openrouter', 'anthropic', 'custom')),
     base_url     TEXT NOT NULL
                       CHECK (base_url = trim(base_url) AND base_url <> ''),
     model        TEXT NOT NULL

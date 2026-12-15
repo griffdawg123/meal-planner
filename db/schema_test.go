@@ -1295,3 +1295,62 @@ func TestRecipeSchema(t *testing.T) {
 		}
 	})
 }
+
+func TestApplySchemaUpgradesLegacyModelProviderTable(t *testing.T) {
+	ctx := context.Background()
+	database, err := sql.Open("sqlite", ":memory:?_foreign_keys=on")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	// Create a legacy model_provider table without the provider column.
+	if _, err := database.ExecContext(ctx, `
+		CREATE TABLE household (
+			id TEXT PRIMARY KEY CHECK (id <> ''),
+			name TEXT NOT NULL,
+			timezone TEXT NOT NULL,
+			created_by_member_id TEXT NOT NULL,
+			created_at TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE model_provider (
+			household_id TEXT NOT NULL PRIMARY KEY CHECK (household_id <> ''),
+			base_url     TEXT NOT NULL CHECK (base_url = trim(base_url) AND base_url <> ''),
+			model        TEXT NOT NULL CHECK (model = trim(model) AND model <> ''),
+			api_key_ref  TEXT NOT NULL CHECK (api_key_ref GLOB 'env:?*' OR api_key_ref GLOB 'file:/?*'),
+			updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+			FOREIGN KEY (household_id) REFERENCES household (id) ON DELETE CASCADE
+		) WITHOUT ROWID;
+		INSERT INTO household (id, name, timezone, created_by_member_id)
+		VALUES ('hh-1', 'Legacy', 'UTC', 'm-1');
+		INSERT INTO model_provider (household_id, base_url, model, api_key_ref)
+		VALUES ('hh-1', 'https://api.openai.com/v1', 'gpt-4o-mini', 'env:OPENAI_API_KEY');
+	`); err != nil {
+		t.Fatalf("seed legacy tables: %v", err)
+	}
+
+	if err := mealdb.ApplySchema(ctx, database); err != nil {
+		t.Fatalf("ApplySchema on legacy db: %v", err)
+	}
+
+	// Reapplying must be idempotent.
+	if err := mealdb.ApplySchema(ctx, database); err != nil {
+		t.Fatalf("reapply ApplySchema: %v", err)
+	}
+
+	var provider string
+	if err := database.QueryRowContext(ctx, `SELECT provider FROM model_provider WHERE household_id = 'hh-1'`).Scan(&provider); err != nil {
+		t.Fatalf("query upgraded provider column: %v", err)
+	}
+	if provider != "" {
+		t.Fatalf("legacy row provider: got %q, want empty string", provider)
+	}
+
+	// CHECK constraint allows valid provider values and rejects invalid ones.
+	if _, err := database.ExecContext(ctx, `UPDATE model_provider SET provider = 'anthropic' WHERE household_id = 'hh-1'`); err != nil {
+		t.Fatalf("update to valid provider failed: %v", err)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE model_provider SET provider = 'invalid' WHERE household_id = 'hh-1'`); err == nil {
+		t.Fatal("expected CHECK constraint error for invalid provider value")
+	}
+}
