@@ -1,12 +1,11 @@
 # Self-hosting
 
-Meal Planner runs as one program with one SQLite file and one optional secret, the Telegram bot
-token. Everything it stores stays on the machine you run it on. Nothing is sent anywhere except
-to Telegram, and only once you configure a bot.
+Meal Planner runs as one program with one SQLite file and optional Telegram, SMTP, and model-provider
+secrets. Household data stays in the SQLite file on the machine you run it on. Optional integrations
+can send data to Telegram, SMTP email servers, and configured model providers.
 
-This guide covers what the application can do today. It has no web interface or HTTP listener
-yet, and it does not use a language model yet. When those features arrive, this guide will cover
-their settings too.
+This guide covers the web UI and HTTP listener enabled by `-web-addr`, the optional Telegram bot,
+magic-link email delivery, and deployment or household model providers.
 
 ## Prerequisites
 
@@ -45,9 +44,14 @@ The program takes flags and environment variables. It reads no configuration fil
 | `SMTP_PASSWORD` | Direct SMTP password (convenient for local development) | unset |
 | `SMTP_PASSWORD_FILE` | Path to a file containing the SMTP password (**recommended** for self-hosting) | unset |
 | `SMTP_TLS_MODE` | TLS mode: `starttls`, `tls`, or `none` | `starttls` |
+| `MODEL_PROVIDER_BASE_URL` | Deployment model-provider API root, such as `https://api.openai.com/v1` | unset |
+| `MODEL_PROVIDER_MODEL` | Deployment model name | unset |
+| `MODEL_PROVIDER_API_KEY` | Deployment API key itself | unset |
+| `MODEL_PROVIDER_API_KEY_FILE` | Path to a file containing the deployment API key | unset |
 
-Set at most one of each `*_FILE` secret pair (`TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_TOKEN_FILE` and
-`SMTP_PASSWORD` / `SMTP_PASSWORD_FILE`). The program writes its log to standard error.
+Set at most one of each `*_FILE` secret pair (`TELEGRAM_BOT_TOKEN` / `TELEGRAM_BOT_TOKEN_FILE`,
+`SMTP_PASSWORD` / `SMTP_PASSWORD_FILE`, and `MODEL_PROVIDER_API_KEY` /
+`MODEL_PROVIDER_API_KEY_FILE`). The program writes its log to standard error.
 
 ### SMTP email delivery for magic-link sign-in
 
@@ -133,7 +137,7 @@ explanation instead of retrying.
 
 ## Secrets
 
-### The Telegram bot token is the only secret today
+### The Telegram bot token
 
 The token lets anyone who has it read and send messages as your bot. The program reads it at
 startup, keeps it in memory, and never writes it to the database or the log. Keep it out of
@@ -168,10 +172,17 @@ doesn't restart the program in a loop. To confirm the bot works, message it `/pi
 To rotate the token, revoke it in @BotFather, write the new token to the secret file, and restart
 the program.
 
-### Model provider credentials are not used yet
+### Deployment model provider
 
-The [product specification](product-spec.md#model-providers) plans a model provider API key,
-also stored as a secret. The program does not read one yet, so you don't need one to run it.
+When `-web-addr` is enabled, the web UI can use an OpenAI-compatible deployment default. Set all
+three of `MODEL_PROVIDER_BASE_URL`, `MODEL_PROVIDER_MODEL`, and exactly one of
+`MODEL_PROVIDER_API_KEY` or `MODEL_PROVIDER_API_KEY_FILE`. The provider is optional; with no
+provider configured, the web application remains available but model-backed chat is unavailable
+until the deployment or a household supplies a valid provider.
+
+The key itself is never read into the database. A stored household provider may use
+`env:NAME` or `file:/absolute/path` as an API-key reference, and the deployment variables above
+also resolve the key at use time.
 
 ## Example: systemd service
 
