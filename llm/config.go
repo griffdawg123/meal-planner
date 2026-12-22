@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -277,4 +278,16 @@ func (p *ProviderConfigs) ForHousehold(ctx context.Context, householdID string) 
 
 func invalidConfig(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalidProviderConfig, fmt.Sprintf(format, args...))
+}
+
+// NewProvider constructs the matching Provider adapter for config (Anthropic's native Messages API
+// when Provider is "anthropic" or BaseURL is AnthropicPreset.BaseURL; OpenAI-compatible otherwise).
+func NewProvider(config ProviderConfig, httpClient *http.Client) (Provider, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	if config.Provider == AnthropicPreset.Name || (config.Provider == "" && config.BaseURL == AnthropicPreset.BaseURL) {
+		return NewAnthropicProvider(config, httpClient)
+	}
+	return NewOpenAICompatibleProvider(config, httpClient)
 }

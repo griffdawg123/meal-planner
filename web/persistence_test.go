@@ -4,17 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/household"
+	"github.com/griffdawg123/meal-planner/llm"
 	"github.com/griffdawg123/meal-planner/recipe"
+	"github.com/griffdawg123/meal-planner/shoppinglist"
 	"github.com/griffdawg123/meal-planner/web"
 )
 
@@ -342,5 +346,156 @@ func TestChatEndpointsWithoutDatabaseFailCleanly(t *testing.T) {
 	}
 	if err := srv.PostAssistantMessage(context.Background(), "household", "hi"); err == nil {
 		t.Error("PostAssistantMessage without Database: got nil error, want error")
+	}
+}
+
+func TestConfirmedPlanPersistsGeneratedShoppingListSourcesAndArchivesPreviousWeek(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "meal-planner.db")
+
+	app := startPersistentApp(t, path)
+	fixedWeek1 := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+	app.responder.WithNow(func() time.Time { return fixedWeek1 })
+
+	hhID, memberID := app.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	alice := auth.Principal{HouseholdID: hhID, MemberID: memberID}
+
+	if err := app.households.SaveDraftDinners(ctx, hhID,
+		household.DraftDinner{Night: "2026-04-20", Title: "Pasta"},
+	); err != nil {
+		t.Fatalf("save draft dinners: %v", err)
+	}
+
+	// Failing confirmation (e.g. unconfigured provider) must not mark the draft as confirmed.
+	app.responder.WithPlanConfirmer(web.PlanConfirmerFunc(func(_ context.Context, _, _ string) (web.ConfirmedPlanResult, error) {
+		return web.ConfirmedPlanResult{}, fmt.Errorf("%w: %w", llm.ErrProviderNotConfigured, recipe.ErrNoSuitableRecipe)
+	}))
+	failReply := app.respond(t, alice, "confirm plan")
+	if !strings.Contains(failReply, "Model") {
+		t.Fatalf("unconfigured confirm reply = %q, want guidance to Model settings", failReply)
+	}
+
+	// Add manual items (one unchecked, one checked) for the same week before confirming.
+	app.respond(t, alice, "add dishwashing liquid")
+	app.respond(t, alice, "add paper towels")
+	app.respond(t, alice, "check paper towels")
+
+	generatedWeek1, err := shoppinglist.Build(hhID, "2026-04-20", []shoppinglist.RecipeInput{
+		{
+			RecipeID:    "recipe-pasta-1",
+			Night:       "2026-04-20",
+			DinnerTitle: "Pasta",
+			Ingredients: []shoppinglist.Ingredient{
+				{Name: "Spaghetti", Quantity: 250, Unit: "g"},
+				{Name: "Tomatoes", Quantity: 2, Unit: "cans"},
+			},
+		},
+	}, shoppinglist.BuildOptions{})
+	if err != nil {
+		t.Fatalf("shoppinglist.Build week 1: %v", err)
+	}
+
+	app.responder.WithPlanConfirmer(web.PlanConfirmerFunc(func(_ context.Context, _, _ string) (web.ConfirmedPlanResult, error) {
+		return web.ConfirmedPlanResult{
+			Week: "2026-04-20",
+			Dinners: []web.ConfirmedDinner{
+				{Night: "2026-04-20", DinnerTitle: "Pasta", RecipeTitle: "Pasta", Portions: 2, Generated: false},
+			},
+			ShoppingList: *generatedWeek1,
+		}, nil
+	}))
+
+	confirmReply := app.respond(t, alice, "confirm plan")
+	for _, want := range []string{
+		"Thanks, the plan is confirmed!",
+		"2026-04-20: Pasta (2 servings, saved)",
+		"- [ ] Spaghetti (250 g)",
+		"- [ ] Tomatoes (2 can)",
+		"- [ ] dishwashing liquid",
+		"- [x] paper towels",
+	} {
+		if !strings.Contains(confirmReply, want) {
+			t.Errorf("confirm reply missing %q:\n%s", want, confirmReply)
+		}
+	}
+
+	// Verify recipe sources were persisted in shopping_list_item_source.
+	var sourceCount int
+	if err := app.db.QueryRowContext(ctx, `SELECT count(*) FROM shopping_list_item_source`).Scan(&sourceCount); err != nil {
+		t.Fatalf("count shopping_list_item_source: %v", err)
+	}
+	if sourceCount != 2 {
+		t.Fatalf("shopping_list_item_source count = %d, want 2", sourceCount)
+	}
+
+	// Check off a generated item and verify sources survive the update + restart.
+	if got := app.respond(t, alice, "check spaghetti"); got != `Checked off "Spaghetti" on your shopping list.` {
+		t.Fatalf("check spaghetti = %q", got)
+	}
+	app.stop(t)
+
+	app = startPersistentApp(t, path)
+	afterRestart := app.respond(t, alice, "shopping list")
+	for _, want := range []string{
+		"- [x] Spaghetti (250 g)",
+		"- [ ] Tomatoes (2 can)",
+		"- [ ] dishwashing liquid",
+		"- [x] paper towels",
+	} {
+		if !strings.Contains(afterRestart, want) {
+			t.Errorf("shopping list after restart missing %q:\n%s", want, afterRestart)
+		}
+	}
+	if err := app.db.QueryRowContext(ctx, `SELECT count(*) FROM shopping_list_item_source`).Scan(&sourceCount); err != nil {
+		t.Fatalf("count shopping_list_item_source after restart: %v", err)
+	}
+	if sourceCount != 2 {
+		t.Fatalf("shopping_list_item_source count after restart = %d, want 2", sourceCount)
+	}
+
+	// Confirming a later week archives the previous week's open list.
+	if err := app.households.ReplaceDraftDinners(ctx, hhID,
+		household.DraftDinner{Night: "2026-04-27", Title: "Tacos"},
+	); err != nil {
+		t.Fatalf("replace draft dinners week 2: %v", err)
+	}
+	generatedWeek2, err := shoppinglist.Build(hhID, "2026-04-27", []shoppinglist.RecipeInput{
+		{
+			RecipeID:    "recipe-tacos-1",
+			Night:       "2026-04-27",
+			DinnerTitle: "Tacos",
+			Ingredients: []shoppinglist.Ingredient{
+				{Name: "Black beans", Quantity: 1, Unit: "can"},
+			},
+		},
+	}, shoppinglist.BuildOptions{})
+	if err != nil {
+		t.Fatalf("shoppinglist.Build week 2: %v", err)
+	}
+	app.responder.WithPlanConfirmer(web.PlanConfirmerFunc(func(_ context.Context, _, _ string) (web.ConfirmedPlanResult, error) {
+		return web.ConfirmedPlanResult{
+			Week: "2026-04-27",
+			Dinners: []web.ConfirmedDinner{
+				{Night: "2026-04-27", DinnerTitle: "Tacos", RecipeTitle: "Tacos", Portions: 2, Generated: true},
+			},
+			ShoppingList: *generatedWeek2,
+		}, nil
+	}))
+	week2Reply := app.respond(t, alice, "confirm plan")
+	if !strings.Contains(week2Reply, "Black beans (1 can)") {
+		t.Fatalf("week 2 confirm reply = %q, want Black beans", week2Reply)
+	}
+
+	var archivedCount int
+	if err := app.db.QueryRowContext(ctx, `
+		SELECT count(*) FROM shopping_list WHERE household_id = ? AND week = '2026-04-20' AND status = 'archived'
+	`, hhID).Scan(&archivedCount); err != nil {
+		t.Fatalf("count archived shopping list: %v", err)
+	}
+	if archivedCount != 1 {
+		t.Errorf("week 1 archived list count = %d, want 1", archivedCount)
+	}
+	if got := app.respond(t, alice, "shopping list"); got != "Shopping list:\n- [ ] Black beans (1 can)" {
+		t.Errorf("open shopping list for week 2 = %q", got)
 	}
 }

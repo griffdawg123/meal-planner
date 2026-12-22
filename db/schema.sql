@@ -527,6 +527,24 @@ CREATE TABLE IF NOT EXISTS shopping_list_item (
         ON DELETE CASCADE
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS shopping_list_item_source (
+    item_id      TEXT NOT NULL
+                      CHECK (item_id <> ''),
+    position     INTEGER NOT NULL
+                      CHECK (typeof(position) = 'integer' AND position >= 0),
+    recipe_id    TEXT NOT NULL
+                      CHECK (recipe_id <> ''),
+    night        TEXT NOT NULL
+                      CHECK (typeof(night) = 'text' AND night IS date(night)),
+    dinner_title TEXT NOT NULL
+                      DEFAULT '',
+
+    PRIMARY KEY (item_id, position),
+    FOREIGN KEY (item_id)
+        REFERENCES shopping_list_item (id)
+        ON DELETE CASCADE
+) WITHOUT ROWID;
+
 -- The draft plan a household last confirmed, as a fingerprint of its dinners,
 -- so confirming the same draft again is reported rather than repeated.
 CREATE TABLE IF NOT EXISTS confirmed_plan (

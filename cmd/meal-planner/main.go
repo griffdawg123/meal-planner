@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/griffdawg123/meal-planner/app"
 	"github.com/griffdawg123/meal-planner/auth"
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/household"
@@ -135,8 +136,31 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.S
 	events := &household.DraftPlanEvents{}
 	planner := household.NewPlanner(households, events)
 
-	responder := web.NewHouseholdResponder(database, households, planner, recipes).
+	confirmations := app.NewConfirmationWorkflow(households, recipes, nil).
 		WithProviderConfigs(providerConfigs)
+	responder := web.NewHouseholdResponder(database, households, planner, recipes).
+		WithProviderConfigs(providerConfigs).
+		WithPlanConfirmer(web.PlanConfirmerFunc(func(ctx context.Context, householdID, memberID string) (web.ConfirmedPlanResult, error) {
+			plan, err := confirmations.Confirm(ctx, householdID, memberID)
+			if err != nil {
+				return web.ConfirmedPlanResult{}, err
+			}
+			dinners := make([]web.ConfirmedDinner, len(plan.Dinners))
+			for i, d := range plan.Dinners {
+				dinners[i] = web.ConfirmedDinner{
+					Night:       d.Night,
+					DinnerTitle: d.Dinner.Title,
+					RecipeTitle: d.Recipe.Title,
+					Portions:    d.Recipe.Portions,
+					Generated:   d.Resolution == app.RecipeGenerated,
+				}
+			}
+			return web.ConfirmedPlanResult{
+				Week:         plan.Week,
+				Dinners:      dinners,
+				ShoppingList: plan.ShoppingList,
+			}, nil
+		}))
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,

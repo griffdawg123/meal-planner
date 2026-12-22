@@ -353,6 +353,57 @@ func TestProviderConfigs(t *testing.T) {
 	})
 }
 
+func TestNewProviderDispatchesByProviderAndBaseURL(t *testing.T) {
+	t.Run("anthropic provider", func(t *testing.T) {
+		p, err := llm.NewProvider(llm.ProviderConfig{
+			Provider: "anthropic",
+			BaseURL:  "https://api.anthropic.com/v1",
+			Model:    "claude-sonnet-4-20250514",
+			APIKey:   "env:ANTHROPIC_API_KEY",
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewProvider(anthropic): %v", err)
+		}
+		if _, ok := p.(*llm.AnthropicProvider); !ok {
+			t.Fatalf("NewProvider(anthropic) returned %T, want *llm.AnthropicProvider", p)
+		}
+	})
+
+	t.Run("blank provider with anthropic preset base URL", func(t *testing.T) {
+		p, err := llm.NewProvider(llm.ProviderConfig{
+			BaseURL: llm.AnthropicPreset.BaseURL,
+			Model:   "claude-sonnet-4-20250514",
+			APIKey:  "env:ANTHROPIC_API_KEY",
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewProvider(anthropic URL): %v", err)
+		}
+		if _, ok := p.(*llm.AnthropicProvider); !ok {
+			t.Fatalf("NewProvider(anthropic URL) returned %T, want *llm.AnthropicProvider", p)
+		}
+	})
+
+	t.Run("custom openai-compatible without API key", func(t *testing.T) {
+		p, err := llm.NewProvider(llm.ProviderConfig{
+			Provider: "custom",
+			BaseURL:  "http://localhost:8080/v1",
+			Model:    "chat",
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewProvider(custom): %v", err)
+		}
+		if _, ok := p.(*llm.OpenAICompatibleProvider); !ok {
+			t.Fatalf("NewProvider(custom) returned %T, want *llm.OpenAICompatibleProvider", p)
+		}
+	})
+
+	t.Run("invalid config rejected", func(t *testing.T) {
+		if _, err := llm.NewProvider(llm.ProviderConfig{BaseURL: "not-a-url"}, nil); !errors.Is(err, llm.ErrInvalidProviderConfig) {
+			t.Fatalf("NewProvider(invalid) error = %v, want ErrInvalidProviderConfig", err)
+		}
+	})
+}
+
 func writeSecret(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "secret")
