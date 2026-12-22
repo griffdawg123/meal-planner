@@ -17,6 +17,7 @@ import (
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/household"
 	"github.com/griffdawg123/meal-planner/llm"
+	"github.com/griffdawg123/meal-planner/recipe"
 	"github.com/griffdawg123/meal-planner/web"
 	_ "modernc.org/sqlite"
 )
@@ -176,5 +177,110 @@ func TestConcurrentChatRequestsAgainstFileDatabase(t *testing.T) {
 		if got := strings.Count(chat.Reply.Content, "\n- [ ] item "); got != perHousehold {
 			t.Errorf("shopping list has %d items, want %d:\n%s", got, perHousehold, chat.Reply.Content)
 		}
+	}
+}
+
+func TestWebServerPlanConfirmationGeneratesPersistedShoppingList(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(llm.ProviderBaseURLEnv, "")
+	t.Setenv(llm.ProviderModelEnv, "")
+	t.Setenv(llm.ProviderAPIKeyEnv, "")
+	t.Setenv(llm.ProviderAPIKeyFileEnv, "")
+
+	database := openTestDB(t)
+	srv, err := newWebServer(database, web.LoggingMagicLinkSender)
+	if err != nil {
+		t.Fatalf("newWebServer: %v", err)
+	}
+
+	households := household.NewService(database)
+	authentication := auth.NewService(database)
+	recipes := recipe.NewService(database)
+
+	hh, err := households.CreateHousehold(ctx, "Home", "Australia/Melbourne", "Alice")
+	if err != nil {
+		t.Fatalf("create household: %v", err)
+	}
+	if err := authentication.LinkEmail(ctx, hh.ID, hh.CreatorID, "alice@example.com"); err != nil {
+		t.Fatalf("link email: %v", err)
+	}
+	link, err := authentication.RequestMagicLink(ctx, "alice@example.com")
+	if err != nil {
+		t.Fatalf("request magic link: %v", err)
+	}
+	session, err := authentication.VerifyMagicLink(ctx, link)
+	if err != nil {
+		t.Fatalf("verify magic link: %v", err)
+	}
+	cookie := &http.Cookie{Name: web.SessionCookieName, Value: session.Token}
+
+	if _, err := households.AddStaple(ctx, hh.ID, "salt"); err != nil {
+		t.Fatalf("add staple: %v", err)
+	}
+	if _, err := recipes.Create(ctx, hh.ID, recipe.Recipe{
+		Title:    "Pasta Marinara",
+		Portions: 2,
+		Ingredients: []recipe.Ingredient{
+			{Name: "Spaghetti", Quantity: 250, Unit: "g"},
+			{Name: "Tomatoes", Quantity: 2, Unit: "cans"},
+			{Name: "Salt", Quantity: 1, Unit: "tsp"},
+		},
+		Instructions: []string{"Cook pasta and toss with tomato sauce."},
+		Source:       recipe.Source{Type: recipe.Manual},
+	}); err != nil {
+		t.Fatalf("create recipe: %v", err)
+	}
+	if err := households.ReplaceDraftDinners(ctx, hh.ID, household.DraftDinner{
+		Night:       "2026-05-01",
+		Title:       "Pasta Marinara",
+		Description: "Simple weeknight pasta",
+	}); err != nil {
+		t.Fatalf("replace draft dinners: %v", err)
+	}
+
+	sendChat := func(msg string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(fmt.Sprintf(`{"message":%q}`, msg)))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/chat %q: status %d: %s", msg, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Reply web.Message `json:"reply"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+			t.Fatalf("decode reply: %v", err)
+		}
+		return out.Reply.Content
+	}
+
+	reply := sendChat("confirm plan")
+	for _, want := range []string{
+		"Thanks, the plan is confirmed!",
+		"2026-05-01: Pasta Marinara (2 servings, saved)",
+		"- [ ] Spaghetti (250 g)",
+		"- [ ] Tomatoes (2 can)",
+	} {
+		if !strings.Contains(reply, want) {
+			t.Errorf("confirm plan reply missing %q:\n%s", want, reply)
+		}
+	}
+	if strings.Contains(strings.ToLower(reply), "salt") {
+		t.Errorf("confirm plan reply included excluded staple salt:\n%s", reply)
+	}
+
+	listReply := sendChat("shopping list")
+	for _, want := range []string{"- [ ] Spaghetti (250 g)", "- [ ] Tomatoes (2 can)"} {
+		if !strings.Contains(listReply, want) {
+			t.Errorf("shopping list reply missing %q:\n%s", want, listReply)
+		}
+	}
+
+	// Re-confirming the same draft reports already confirmed.
+	if got := sendChat("confirm plan"); got != "The current draft plan is already confirmed." {
+		t.Errorf("second confirm plan = %q, want already confirmed", got)
 	}
 }

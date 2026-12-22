@@ -174,9 +174,9 @@ redeploys. All of them cascade on household deletion.
   (rowid) order; `created_at` is the RFC 3339 UTC timestamp with nanoseconds that the API returns.
   `member_id` is the sender of a user message and `NULL` for assistant messages; it becomes `NULL`
   if the member is removed, so the household keeps its history.
-- `shopping_list` and `shopping_list_item` store a household's weekly lists and their ordered
-  items, including quantity, unit, checked state, and origin. A partial unique index allows at most
-  one `open` list per household, matching `shoppinglist.List`; archived lists are kept. Recipe
-  sources for generated items are not stored yet.
+- `shopping_list`, `shopping_list_item`, and `shopping_list_item_source` store a household's weekly
+  lists, their ordered items (including quantity, unit, checked state, and origin), and the recipe
+  references that contributed to generated items. A partial unique index allows at most one `open`
+  list per household, matching `shoppinglist.List`; archived lists are kept.
 - `confirmed_plan` records a fingerprint (SHA-256) of the draft each household last confirmed, so
   confirming the same draft again is reported instead of repeated.

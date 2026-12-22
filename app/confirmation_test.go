@@ -229,8 +229,53 @@ func TestPlanConfirmationEndToEnd(t *testing.T) {
 			t.Fatalf("replace draft dinners: %v", err)
 		}
 
-		if _, err := application.Confirmations.Confirm(ctx, hh.ID, hh.CreatorID); !errors.Is(err, recipe.ErrNoSuitableRecipe) {
-			t.Fatalf("Confirm without LLM: got %v, want ErrNoSuitableRecipe", err)
+		_, err = application.Confirmations.Confirm(ctx, hh.ID, hh.CreatorID)
+		if !errors.Is(err, recipe.ErrNoSuitableRecipe) || !errors.Is(err, llm.ErrProviderNotConfigured) {
+			t.Fatalf("Confirm without LLM: got %v, want wrapping ErrNoSuitableRecipe and ErrProviderNotConfigured", err)
+		}
+	})
+
+	t.Run("resolves per-household provider and records model name on generated recipe", func(t *testing.T) {
+		ctx := context.Background()
+		provider := &stubLLMProvider{
+			fn: func(_ context.Context, req llm.RecipeRequest) (llm.Recipe, error) {
+				return llm.Recipe{
+					Title:    req.Dinner.Title,
+					Portions: req.Portions,
+					Ingredients: []llm.Ingredient{
+						{Name: "Noodles", Quantity: 200, Unit: "g"},
+					},
+					Steps: []string{"Boil noodles and serve in broth."},
+				}, nil
+			},
+		}
+		database := newTestDatabase(t)
+		households := household.NewService(database)
+		recipes := recipe.NewService(database)
+		workflow := app.NewConfirmationWorkflow(households, recipes, nil).
+			WithProviderResolver(func(_ context.Context, _ string) (llm.Provider, string, error) {
+				return provider, "custom-model-v1", nil
+			})
+
+		hh, err := households.CreateHousehold(ctx, "Home", "Australia/Sydney", "Alice")
+		if err != nil {
+			t.Fatalf("create household: %v", err)
+		}
+		if err := households.ReplaceDraftDinners(ctx, hh.ID, household.DraftDinner{
+			Night: "2026-10-05", Title: "Ramen", Description: "Broth and noodles.",
+		}); err != nil {
+			t.Fatalf("replace draft dinners: %v", err)
+		}
+
+		plan, err := workflow.Confirm(ctx, hh.ID, hh.CreatorID)
+		if err != nil {
+			t.Fatalf("Confirm with resolver: %v", err)
+		}
+		if plan.Dinners[0].Resolution != app.RecipeGenerated {
+			t.Fatalf("resolution = %q, want %q", plan.Dinners[0].Resolution, app.RecipeGenerated)
+		}
+		if plan.Dinners[0].Recipe.Source.Model != "custom-model-v1" {
+			t.Errorf("generated recipe source model = %q, want %q", plan.Dinners[0].Recipe.Source.Model, "custom-model-v1")
 		}
 	})
 

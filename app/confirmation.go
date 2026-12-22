@@ -46,15 +46,21 @@ type ConfirmedPlan struct {
 	ShoppingList shoppinglist.List
 }
 
+// ProviderResolver resolves the LLM provider and model name to use for generating recipes for
+// householdID. Returning llm.ErrProviderNotConfigured (or a nil provider with nil error) disables
+// LLM recipe generation for that household.
+type ProviderResolver func(ctx context.Context, householdID string) (provider llm.Provider, modelName string, err error)
+
 // ConfirmationWorkflow turns a household's confirmed draft plan into exact recipes (reusing
 // suitable stored recipes and falling back to LLM generation when configured) and a combined
 // weekly shopping list excluding household staples. Confirming the same draft plan more than once
 // returns the previously confirmed result without double-generating.
 type ConfirmationWorkflow struct {
-	households *household.Service
-	recipes    *recipe.Service
-	provider   llm.Provider
-	modelName  string
+	households      *household.Service
+	recipes         *recipe.Service
+	provider        llm.Provider
+	resolveProvider ProviderResolver
+	modelName       string
 
 	mu        sync.Mutex
 	inFlight  map[string]*sync.Mutex
@@ -74,6 +80,46 @@ func NewConfirmationWorkflow(households *household.Service, recipes *recipe.Serv
 		confirmed:  make(map[string]ConfirmedPlan),
 		latest:     make(map[string]ConfirmedPlan),
 	}
+}
+
+// WithProviderResolver configures per-household LLM provider resolution for recipe generation.
+func (w *ConfirmationWorkflow) WithProviderResolver(resolver ProviderResolver) *ConfirmationWorkflow {
+	w.resolveProvider = resolver
+	return w
+}
+
+// WithProviderConfigs configures per-household LLM provider resolution backed by configs.
+func (w *ConfirmationWorkflow) WithProviderConfigs(configs *llm.ProviderConfigs) *ConfirmationWorkflow {
+	if configs == nil {
+		w.resolveProvider = nil
+		return w
+	}
+	w.resolveProvider = func(ctx context.Context, householdID string) (llm.Provider, string, error) {
+		cfg, err := configs.ForHousehold(ctx, householdID)
+		if err != nil {
+			return nil, "", err
+		}
+		p, err := llm.NewProvider(cfg, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		return p, cfg.Model, nil
+	}
+	return w
+}
+
+func (w *ConfirmationWorkflow) providerForHousehold(ctx context.Context, householdID string) (llm.Provider, string, error) {
+	if w.resolveProvider != nil {
+		provider, modelName, err := w.resolveProvider(ctx, householdID)
+		if err != nil {
+			return nil, "", err
+		}
+		if strings.TrimSpace(modelName) == "" {
+			modelName = w.modelName
+		}
+		return provider, modelName, nil
+	}
+	return w.provider, w.modelName, nil
 }
 
 // Latest returns the most recently confirmed plan for householdID, if any.
@@ -233,8 +279,12 @@ func (w *ConfirmationWorkflow) resolveDinnerRecipe(
 		return recipe.Recipe{}, "", err
 	}
 
-	if w.provider == nil {
-		return recipe.Recipe{}, "", fmt.Errorf("no LLM provider configured: %w", err)
+	provider, modelName, resolveErr := w.providerForHousehold(ctx, householdID)
+	if errors.Is(resolveErr, llm.ErrProviderNotConfigured) || (resolveErr == nil && provider == nil) {
+		return recipe.Recipe{}, "", fmt.Errorf("%w: %w", llm.ErrProviderNotConfigured, err)
+	}
+	if resolveErr != nil {
+		return recipe.Recipe{}, "", fmt.Errorf("resolve model provider for %q on %s: %w", dinner.Title, dinner.Night, resolveErr)
 	}
 
 	req := llm.RecipeRequest{
@@ -243,7 +293,7 @@ func (w *ConfirmationWorkflow) resolveDinnerRecipe(
 		HardConstraints: prefs.HardConstraints,
 		SoftPreferences: prefs.SoftPreferences,
 	}
-	generated, err := w.provider.GenerateRecipe(ctx, req)
+	generated, err := provider.GenerateRecipe(ctx, req)
 	if err != nil {
 		return recipe.Recipe{}, "", fmt.Errorf("generate recipe for %q on %s: %w", dinner.Title, dinner.Night, err)
 	}
@@ -269,7 +319,7 @@ func (w *ConfirmationWorkflow) resolveDinnerRecipe(
 		Conflicts:    generated.Conflicts,
 		Source: recipe.Source{
 			Type:        recipe.Generated,
-			Model:       w.modelName,
+			Model:       modelName,
 			GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		},
 	})

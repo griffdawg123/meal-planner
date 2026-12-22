@@ -29,6 +29,36 @@ var datePattern = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}\b`)
 // household.
 type ProviderResolver func(ctx context.Context, householdID string) (llm.Provider, error)
 
+// ConfirmedDinner summarizes one dinner night resolved during plan confirmation.
+type ConfirmedDinner struct {
+	Night       string
+	DinnerTitle string
+	RecipeTitle string
+	Portions    int
+	Generated   bool
+}
+
+// ConfirmedPlanResult holds the resolved dinners and combined weekly shopping list produced when a
+// household confirms its draft plan.
+type ConfirmedPlanResult struct {
+	Week         string
+	Dinners      []ConfirmedDinner
+	ShoppingList shoppinglist.List
+}
+
+// PlanConfirmer resolves exact recipes and builds the weekly shopping list for a confirmed plan.
+type PlanConfirmer interface {
+	ConfirmPlan(ctx context.Context, householdID, memberID string) (ConfirmedPlanResult, error)
+}
+
+// PlanConfirmerFunc adapts a function to PlanConfirmer.
+type PlanConfirmerFunc func(ctx context.Context, householdID, memberID string) (ConfirmedPlanResult, error)
+
+// ConfirmPlan calls f.
+func (f PlanConfirmerFunc) ConfirmPlan(ctx context.Context, householdID, memberID string) (ConfirmedPlanResult, error) {
+	return f(ctx, householdID, memberID)
+}
+
 // HouseholdResponder connects web chat messages to real household, planning, recipe, and
 // shopping-list operations, scoped to the authenticated principal's household. Shopping lists and
 // confirmed plans are stored in the database, so they survive restarts.
@@ -37,6 +67,7 @@ type HouseholdResponder struct {
 	households      *household.Service
 	planner         *household.Planner
 	recipes         *recipe.Service
+	confirmer       PlanConfirmer
 	resolveProvider ProviderResolver
 	providerConfigs *llm.ProviderConfigs
 	now             func() time.Time
@@ -96,6 +127,13 @@ func (r *HouseholdResponder) WithProvider(provider llm.Provider) *HouseholdRespo
 	return r
 }
 
+// WithPlanConfirmer configures the confirmation workflow used when a household confirms its draft
+// plan so exact recipes are resolved/generated and the combined shopping list is persisted.
+func (r *HouseholdResponder) WithPlanConfirmer(confirmer PlanConfirmer) *HouseholdResponder {
+	r.confirmer = confirmer
+	return r
+}
+
 // WithProviderConfigs configures per-household provider resolution backed by configs.
 func (r *HouseholdResponder) WithProviderConfigs(configs *llm.ProviderConfigs) *HouseholdResponder {
 	r.providerConfigs = configs
@@ -108,7 +146,7 @@ func (r *HouseholdResponder) WithProviderConfigs(configs *llm.ProviderConfigs) *
 		if err != nil {
 			return nil, err
 		}
-		return llm.NewOpenAICompatibleProvider(cfg, nil)
+		return llm.NewProvider(cfg, nil)
 	}
 	return r
 }
@@ -595,9 +633,36 @@ func (r *HouseholdResponder) handleConfirmPlan(ctx context.Context, principal au
 		return "The current draft plan is already confirmed.", nil
 	}
 
+	if r.confirmer == nil {
+		if err := r.planner.ConfirmPlan(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+			return formatHouseholdError(err), nil
+		}
+
+		if _, err := r.database.ExecContext(ctx, `
+			INSERT INTO confirmed_plan (household_id, fingerprint) VALUES (?, ?)
+			ON CONFLICT (household_id) DO UPDATE
+			SET fingerprint = excluded.fingerprint, confirmed_at = excluded.confirmed_at
+		`, principal.HouseholdID, fp); err != nil {
+			return formatStorageError("save confirmed plan", err), nil
+		}
+
+		return "Thanks, the plan is confirmed. I'll let everyone know when the recipes and shopping list are ready.", nil
+	}
+
+	result, err := r.confirmer.ConfirmPlan(ctx, principal.HouseholdID, principal.MemberID)
+	if err != nil {
+		return r.formatConfirmationError(ctx, principal.HouseholdID, err), nil
+	}
+
 	if err := r.planner.ConfirmPlan(ctx, principal.HouseholdID, principal.MemberID); err != nil {
 		return formatHouseholdError(err), nil
 	}
+
+	savedList, err := r.saveConfirmedShoppingList(ctx, principal.HouseholdID, result.ShoppingList)
+	if err != nil {
+		return formatStorageError("save confirmed shopping list", err), nil
+	}
+	result.ShoppingList = savedList
 
 	if _, err := r.database.ExecContext(ctx, `
 		INSERT INTO confirmed_plan (household_id, fingerprint) VALUES (?, ?)
@@ -607,7 +672,82 @@ func (r *HouseholdResponder) handleConfirmPlan(ctx context.Context, principal au
 		return formatStorageError("save confirmed plan", err), nil
 	}
 
-	return "Thanks, the plan is confirmed. I'll let everyone know when the recipes and shopping list are ready.", nil
+	return formatConfirmedPlanReply(result), nil
+}
+
+func (r *HouseholdResponder) formatConfirmationError(ctx context.Context, householdID string, err error) string {
+	switch {
+	case errors.Is(err, llm.ErrProviderNotConfigured) && errors.Is(err, recipe.ErrNoSuitableRecipe):
+		return "I couldn't confirm the plan yet because some drafted dinners don't match saved recipes and no model provider is configured. Open **Model** settings to connect one (or add matching recipes to your recipe book), then confirm again."
+	case errors.Is(err, household.ErrPermissionDenied),
+		errors.Is(err, household.ErrHardConstraint),
+		errors.Is(err, household.ErrHouseholdNotFound),
+		errors.Is(err, household.ErrMemberNotFound),
+		errors.Is(err, household.ErrInvalidInput),
+		errors.Is(err, recipe.ErrInvalidInput):
+		return formatHouseholdError(err)
+	default:
+		return r.formatLLMFailureReply(ctx, householdID, err)
+	}
+}
+
+func formatConfirmedPlanReply(result ConfirmedPlanResult) string {
+	var b strings.Builder
+	b.WriteString("Thanks, the plan is confirmed! Your recipes and shopping list are ready.")
+	if len(result.Dinners) > 0 {
+		b.WriteString("\n\nRecipes:")
+		for _, d := range result.Dinners {
+			b.WriteString("\n- ")
+			b.WriteString(d.Night)
+			b.WriteString(": ")
+			title := strings.TrimSpace(d.RecipeTitle)
+			if title == "" {
+				title = strings.TrimSpace(d.DinnerTitle)
+			}
+			b.WriteString(title)
+			source := "saved"
+			if d.Generated {
+				source = "generated"
+			}
+			if d.Portions > 0 {
+				b.WriteString(fmt.Sprintf(" (%d servings, %s)", d.Portions, source))
+			} else {
+				b.WriteString(fmt.Sprintf(" (%s)", source))
+			}
+		}
+	}
+	if len(result.ShoppingList.Items) == 0 {
+		b.WriteString("\n\nShopping list: no additional items needed (all ingredients are covered by your household staples).")
+		return b.String()
+	}
+	b.WriteString("\n\n")
+	b.WriteString(formatShoppingListItems(result.ShoppingList.Items))
+	return b.String()
+}
+
+func formatShoppingListItems(items []shoppinglist.Item) string {
+	var b strings.Builder
+	b.WriteString("Shopping list:")
+	for _, item := range items {
+		mark := "[ ]"
+		if item.Checked {
+			mark = "[x]"
+		}
+		b.WriteString("\n- ")
+		b.WriteString(mark)
+		b.WriteString(" ")
+		b.WriteString(item.Name)
+		if item.Quantity != 1 || strings.TrimSpace(item.Unit) != "" {
+			b.WriteString(" (")
+			b.WriteString(formatQuantity(item.Quantity))
+			if u := strings.TrimSpace(item.Unit); u != "" {
+				b.WriteString(" ")
+				b.WriteString(u)
+			}
+			b.WriteString(")")
+		}
+	}
+	return b.String()
 }
 
 func draftPlanFingerprint(dinners []household.DraftDinner) string {
@@ -716,28 +856,7 @@ func (r *HouseholdResponder) handleViewShoppingList(ctx context.Context, princip
 		return "Your shopping list is empty."
 	}
 
-	var b strings.Builder
-	b.WriteString("Shopping list:")
-	for _, item := range items {
-		mark := "[ ]"
-		if item.Checked {
-			mark = "[x]"
-		}
-		b.WriteString("\n- ")
-		b.WriteString(mark)
-		b.WriteString(" ")
-		b.WriteString(item.Name)
-		if item.Quantity != 1 || strings.TrimSpace(item.Unit) != "" {
-			b.WriteString(" (")
-			b.WriteString(formatQuantity(item.Quantity))
-			if u := strings.TrimSpace(item.Unit); u != "" {
-				b.WriteString(" ")
-				b.WriteString(u)
-			}
-			b.WriteString(")")
-		}
-	}
-	return b.String()
+	return formatShoppingListItems(items)
 }
 
 func (r *HouseholdResponder) handleAddShoppingItem(ctx context.Context, principal auth.Principal, message string) string {
@@ -928,7 +1047,140 @@ func loadOpenList(ctx context.Context, q queryer, householdID string) (*shopping
 		}
 		list.Items = append(list.Items, item)
 	}
-	return &list, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range list.Items {
+		srcRows, err := q.QueryContext(ctx, `
+			SELECT recipe_id, night, dinner_title
+			FROM shopping_list_item_source WHERE item_id = ? ORDER BY position
+		`, list.Items[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for srcRows.Next() {
+			var src shoppinglist.RecipeReference
+			if err := srcRows.Scan(&src.RecipeID, &src.Night, &src.DinnerTitle); err != nil {
+				_ = srcRows.Close()
+				return nil, err
+			}
+			list.Items[i].Sources = append(list.Items[i].Sources, src)
+		}
+		if err := srcRows.Err(); err != nil {
+			_ = srcRows.Close()
+			return nil, err
+		}
+		_ = srcRows.Close()
+	}
+
+	return &list, nil
+}
+
+// saveConfirmedShoppingList persists generated as householdID's open shopping list. Any existing
+// open list for a different week is archived; manual items on an existing open list for the same
+// week are preserved alongside the newly generated items.
+func (r *HouseholdResponder) saveConfirmedShoppingList(ctx context.Context, householdID string, generated shoppinglist.List) (shoppinglist.List, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	tx, err := r.database.BeginTx(ctx, nil)
+	if err != nil {
+		return shoppinglist.List{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existingOpen, err := loadOpenList(ctx, tx, householdID)
+	if err != nil {
+		return shoppinglist.List{}, err
+	}
+
+	var preservedManual []shoppinglist.Item
+	if existingOpen != nil {
+		if existingOpen.Week != generated.Week {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE shopping_list SET status = ? WHERE id = ?
+			`, shoppinglist.ListArchived, existingOpen.ID); err != nil {
+				return shoppinglist.List{}, err
+			}
+		} else {
+			for _, item := range existingOpen.Items {
+				if item.Origin == shoppinglist.ItemManual {
+					preservedManual = append(preservedManual, item)
+				}
+			}
+		}
+	}
+
+	listID := generated.ID
+	if listID == "" {
+		listID = uuid.NewString()
+	}
+	var existingWeekID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM shopping_list WHERE household_id = ? AND week = ?
+	`, householdID, generated.Week).Scan(&existingWeekID)
+	if err == nil {
+		listID = existingWeekID
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return shoppinglist.List{}, err
+	}
+
+	merged := shoppinglist.List{
+		ID:          listID,
+		HouseholdID: householdID,
+		Week:        generated.Week,
+		Status:      shoppinglist.ListOpen,
+		Items:       append([]shoppinglist.Item(nil), generated.Items...),
+	}
+	for _, manual := range preservedManual {
+		if manual.Checked {
+			merged.Items = append(merged.Items, manual)
+			continue
+		}
+		merged, _, _ = merged.AddItem(manual)
+	}
+
+	if err := writeShoppingListTx(ctx, tx, merged); err != nil {
+		return shoppinglist.List{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return shoppinglist.List{}, err
+	}
+	return merged, nil
+}
+
+func writeShoppingListTx(ctx context.Context, tx *sql.Tx, list shoppinglist.List) error {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO shopping_list (id, household_id, week, status) VALUES (?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET week = excluded.week, status = excluded.status
+	`, list.ID, list.HouseholdID, list.Week, list.Status); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM shopping_list_item WHERE list_id = ?`, list.ID); err != nil {
+		return err
+	}
+	for i, item := range list.Items {
+		itemID := item.ID
+		if itemID == "" {
+			itemID = uuid.NewString()
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO shopping_list_item (list_id, position, id, name, quantity, unit, checked, origin)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, list.ID, i, itemID, item.Name, item.Quantity, item.Unit, item.Checked, item.Origin); err != nil {
+			return err
+		}
+		for j, src := range item.Sources {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO shopping_list_item_source (item_id, position, recipe_id, night, dinner_title)
+				VALUES (?, ?, ?, ?, ?)
+			`, itemID, j, src.RecipeID, src.Night, src.DinnerTitle); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // updateOpenList passes householdID's open shopping list (nil when it has none) to change and, in
@@ -952,26 +1204,9 @@ func (r *HouseholdResponder) updateOpenList(ctx context.Context, householdID str
 	if updated == nil {
 		return nil
 	}
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO shopping_list (id, household_id, week, status) VALUES (?, ?, ?, ?)
-		ON CONFLICT (id) DO UPDATE SET week = excluded.week, status = excluded.status
-	`, updated.ID, householdID, updated.Week, updated.Status); err != nil {
+	updated.HouseholdID = householdID
+	if err := writeShoppingListTx(ctx, tx, *updated); err != nil {
 		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM shopping_list_item WHERE list_id = ?`, updated.ID); err != nil {
-		return err
-	}
-	for i, item := range updated.Items {
-		if len(item.Sources) > 0 {
-			return fmt.Errorf("%w: storing recipe sources of item %q is not supported", shoppinglist.ErrInvalidInput, item.Name)
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO shopping_list_item (list_id, position, id, name, quantity, unit, checked, origin)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`, updated.ID, i, item.ID, item.Name, item.Quantity, item.Unit, item.Checked, item.Origin); err != nil {
-			return err
-		}
 	}
 	return tx.Commit()
 }
