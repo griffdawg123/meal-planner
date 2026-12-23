@@ -85,12 +85,25 @@ Do not commit or push directly to `main`. All work, local or in an orb, lands on
 - Open a pull request for the branch with `gh pr create`, referencing the GitHub issue(s) it addresses.
 - Merge only on the user's explicit approval — same bar as publishing itself. Do not self-merge because CI or review looks clean.
 
-  The one exception is `dev/devloop` (see `docs/devloop-workflow.md`), which
-  may merge a PR without per-PR human approval — but only when it ran the
-  full gate itself: an independent reviewer backend passed and required CI
-  checks are green. This does not extend to any other agent or orb work,
-  which still needs explicit human approval to merge, and it does not permit
-  `dev/devloop` to skip, weaken, or bypass its own gate.
+  There are two narrow exceptions where an agent may merge a PR without per-PR
+  human approval:
+
+  1. **`dev/devloop`** (see `docs/devloop-workflow.md`), when it ran its full
+     gate itself (independent reviewer backend passed and required CI checks are
+     green).
+  2. **Puck MCP independent review** (see `.agents/skills/puck-pr-review/SKILL.md`),
+     when **all** of the following hold on the exact current head commit of the PR:
+     - **Puck** (via the `amp-puck` MCP server) performed an independent review of
+       the PR and explicitly approved it with no blocking findings (any requested
+       changes were fixed, re-pushed, and re-approved by Puck).
+     - All required GitHub Actions CI checks (`statusCheckRollup`) are green on
+       that same head commit.
+     - The PR does **not** modify `AGENTS.md` or `.agents/hooks.json` (changes
+       to safety or review rules always require human approval).
+
+  Neither exception permits an agent to skip, weaken, or bypass its gate, or to
+  self-merge when Puck MCP is unavailable. After an approved merge, release the
+  `in-progress` label on the addressed issue(s) and fast-forward local `main`.
 
 `main` is intended to be protected on GitHub (require a pull request before merging; no force pushes or deletions). If a required action to configure or verify that protection is denied by the local permission system, stop, explain what was attempted and why, and let the user configure it or grant the permission — do not look for a workaround.
 
