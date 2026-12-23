@@ -1835,6 +1835,35 @@ func TestRecipesAPIAndURLImport(t *testing.T) {
 		t.Errorf("POST /api/recipes/import (no metadata): status = %d, want 422", noMetaRec.Code)
 	}
 
+	// Upstream HTTP 404 returns 502 with only the status code (no internal dial details).
+	notFoundReq := httptest.NewRequest(http.MethodPost, "/api/recipes/import", strings.NewReader(`{"url":"`+site.URL+`/missing"}`))
+	notFoundReq.Header.Set("Content-Type", "application/json")
+	notFoundReq.AddCookie(aliceCookie)
+	notFoundRec := httptest.NewRecorder()
+	env.server.ServeHTTP(notFoundRec, notFoundReq)
+	if notFoundRec.Code != http.StatusBadGateway || !strings.Contains(notFoundRec.Body.String(), "HTTP 404") {
+		t.Errorf("POST /api/recipes/import (404): status = %d body = %s", notFoundRec.Code, notFoundRec.Body.String())
+	}
+
+	// Default (nil) RecipeHTTPClient blocks loopback SSRF and does not leak dial/socket errors.
+	defaultServer := web.NewServer(web.Config{
+		Auth:       env.auth,
+		Households: env.households,
+		Recipes:    recipes,
+		Database:   env.db,
+	})
+	ssrfReq := httptest.NewRequest(http.MethodPost, "/api/recipes/import", strings.NewReader(`{"url":"`+site.URL+`/lentil-soup"}`))
+	ssrfReq.Header.Set("Content-Type", "application/json")
+	ssrfReq.AddCookie(aliceCookie)
+	ssrfRec := httptest.NewRecorder()
+	defaultServer.ServeHTTP(ssrfRec, ssrfReq)
+	if ssrfRec.Code != http.StatusBadRequest {
+		t.Errorf("POST /api/recipes/import (SSRF loopback): status = %d body = %s, want 400", ssrfRec.Code, ssrfRec.Body.String())
+	}
+	if strings.Contains(ssrfRec.Body.String(), "127.0.0.1") || strings.Contains(ssrfRec.Body.String(), "dial tcp") {
+		t.Errorf("SSRF error leaked internal details: %s", ssrfRec.Body.String())
+	}
+
 	// Household isolation: Bob sees no recipes and cannot delete Alice's.
 	bobListReq := httptest.NewRequest(http.MethodGet, "/api/recipes", nil)
 	bobListReq.AddCookie(bobCookie)

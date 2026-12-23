@@ -20,6 +20,10 @@ func TestParseIngredientLine(t *testing.T) {
 			want: recipe.Ingredient{Name: "spaghetti", Quantity: 250, Unit: "g"},
 		},
 		{
+			line: "200g flour",
+			want: recipe.Ingredient{Name: "flour", Quantity: 200, Unit: "g"},
+		},
+		{
 			line: "1 1/2 tbsp olive oil",
 			want: recipe.Ingredient{Name: "olive oil", Quantity: 1.5, Unit: "tbsp"},
 		},
@@ -146,6 +150,36 @@ func TestImportFromURLSchemaOrgJSONLD(t *testing.T) {
 		_, err := recipe.ImportFromURL(context.Background(), "file:///etc/passwd", srv.Client())
 		if !errors.Is(err, recipe.ErrInvalidInput) {
 			t.Fatalf("error = %v, want ErrInvalidInput", err)
+		}
+	})
+
+	t.Run("default client blocks loopback and private addresses", func(t *testing.T) {
+		_, err := recipe.ImportFromURL(context.Background(), srv.URL+"/pasta", nil)
+		if !errors.Is(err, recipe.ErrImportBlocked) {
+			t.Fatalf("nil client on loopback error = %v, want ErrImportBlocked", err)
+		}
+		for _, blocked := range []string{
+			"http://127.0.0.1:80/pasta",
+			"http://[::1]:80/pasta",
+			"http://169.254.169.254/latest/meta-data/",
+			"http://10.0.0.1/pasta",
+			"http://100.64.0.1/pasta",
+		} {
+			_, err := recipe.ImportFromURL(context.Background(), blocked, nil)
+			if !errors.Is(err, recipe.ErrImportBlocked) {
+				t.Errorf("nil client on %s error = %v, want ErrImportBlocked", blocked, err)
+			}
+		}
+	})
+
+	t.Run("parses unquoted ld+json script type", func(t *testing.T) {
+		raw := `<html><head><script type=application/ld+json>{"@type":"Recipe","name":"Toast","recipeIngredient":["2 slices bread"],"recipeInstructions":["Toast bread."]}</script></head></html>`
+		got, err := recipe.ParseFromHTML("https://example.com/toast", []byte(raw))
+		if err != nil {
+			t.Fatalf("ParseFromHTML unquoted type: %v", err)
+		}
+		if got.Title != "Toast" {
+			t.Errorf("Title = %q, want Toast", got.Title)
 		}
 	})
 }

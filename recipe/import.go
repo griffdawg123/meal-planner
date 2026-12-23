@@ -7,34 +7,114 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 var (
 	// ErrImportFailed identifies a network, HTTP status, or URL validation error during recipe import.
 	ErrImportFailed = errors.New("recipe import failed")
+	// ErrImportBlocked is returned when a recipe URL resolves to a private, loopback, or otherwise
+	// disallowed network address.
+	ErrImportBlocked = errors.New("recipe import blocked: disallowed address")
 	// ErrNoRecipeMetadata is returned when a fetched page contains no usable Schema.org Recipe JSON-LD.
 	ErrNoRecipeMetadata = errors.New("no Schema.org Recipe metadata found")
 )
 
+// ImportStatusError reports a non-2xx HTTP status returned by a remote recipe site.
+type ImportStatusError struct {
+	StatusCode int
+}
+
+func (e *ImportStatusError) Error() string {
+	return fmt.Sprintf("recipe import failed: site returned HTTP %d", e.StatusCode)
+}
+
+func (e *ImportStatusError) Unwrap() error {
+	return ErrImportFailed
+}
+
 const (
 	defaultImportTimeout = 15 * time.Second
 	maxImportBodyBytes   = 2 * 1024 * 1024
+	maxImportRedirects   = 5
 )
 
 var (
-	jsonLDScriptPattern = regexp.MustCompile(`(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json(?:\s*;[^"']*)?["'][^>]*>(.*?)</script>`)
+	jsonLDScriptPattern = regexp.MustCompile(`(?is)<script\b[^>]*\btype\s*=\s*(?:["']application/ld\+json(?:\s*;[^"']*)?["']|application/ld\+json\b)[^>]*>(.*?)</script>`)
+	attachedUnitPattern = regexp.MustCompile(`^(\d+(?:\.\d+)?)\s*([A-Za-z]+)$`)
 	htmlTagPattern      = regexp.MustCompile(`<[^>]+>`)
 	numberPattern       = regexp.MustCompile(`\d+`)
+	cgnatPrefix         = netip.MustParsePrefix("100.64.0.0/10")
 )
 
+func newSafeImportClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout: 10 * time.Second,
+		Control: checkSafeRemoteAddr,
+	}
+	return &http.Client{
+		Timeout: defaultImportTimeout,
+		Transport: &http.Transport{
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          10,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxImportRedirects {
+				return fmt.Errorf("%w: too many redirects", ErrImportFailed)
+			}
+			if _, err := validateImportURL(req.URL.String()); err != nil {
+				return fmt.Errorf("%w: disallowed redirect target", ErrImportBlocked)
+			}
+			return nil
+		},
+	}
+}
+
+func checkSafeRemoteAddr(_ string, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: invalid address", ErrImportBlocked)
+	}
+	if !isPublicAddr(ap.Addr()) {
+		return fmt.Errorf("%w: %s", ErrImportBlocked, ap.Addr().Unmap())
+	}
+	return nil
+}
+
+func isPublicAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return false
+	}
+	if addr.Is4() && cgnatPrefix.Contains(addr) {
+		return false
+	}
+	return true
+}
+
 // ImportFromURL fetches rawURL and extracts a Recipe from its Schema.org JSON-LD metadata.
-// When httpClient is nil, a bounded default client is used.
+// When httpClient is nil, a bounded default client that blocks loopback, private, link-local,
+// multicast, unspecified, and CGNAT addresses is used.
 func ImportFromURL(ctx context.Context, rawURL string, httpClient *http.Client) (Recipe, error) {
 	cleanedURL, err := validateImportURL(rawURL)
 	if err != nil {
@@ -43,7 +123,7 @@ func ImportFromURL(ctx context.Context, rawURL string, httpClient *http.Client) 
 
 	client := httpClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultImportTimeout}
+		client = newSafeImportClient()
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanedURL, nil)
@@ -55,12 +135,15 @@ func ImportFromURL(ctx context.Context, rawURL string, httpClient *http.Client) 
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, ErrImportBlocked) {
+			return Recipe{}, fmt.Errorf("%w: %w", ErrImportFailed, err)
+		}
 		return Recipe{}, fmt.Errorf("%w: could not fetch URL: %v", ErrImportFailed, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Recipe{}, fmt.Errorf("%w: site returned HTTP %d", ErrImportFailed, resp.StatusCode)
+		return Recipe{}, &ImportStatusError{StatusCode: resp.StatusCode}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxImportBodyBytes+1))
@@ -394,6 +477,13 @@ func ParseIngredientLine(line string) Ingredient {
 	fields := strings.Fields(normalized)
 	if len(fields) == 0 {
 		return Ingredient{}
+	}
+
+	// Split attached metric/imperial quantities such as "200g flour" into "200", "g", "flour".
+	if m := attachedUnitPattern.FindStringSubmatch(fields[0]); m != nil && len(fields) > 1 {
+		if _, ok := knownIngredientUnits[strings.ToLower(m[2])]; ok {
+			fields = append([]string{m[1], m[2]}, fields[1:]...)
+		}
 	}
 
 	qty, consumed := parseLeadingQuantity(fields)

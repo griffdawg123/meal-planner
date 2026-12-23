@@ -1415,14 +1415,23 @@ func (s *Server) handleImportRecipe(w http.ResponseWriter, r *http.Request) {
 
 	imported, err := recipe.ImportFromURL(r.Context(), req.URL, s.recipeHTTPClient)
 	if err != nil {
+		var statusErr *recipe.ImportStatusError
 		switch {
 		case errors.Is(err, recipe.ErrInvalidInput):
 			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, recipe.ErrImportBlocked):
+			log.Printf("web: blocked recipe import for %q: %v", req.URL, err)
+			writeJSONError(w, http.StatusBadRequest, "that URL cannot be imported")
 		case errors.Is(err, recipe.ErrNoRecipeMetadata):
 			writeJSONError(w, http.StatusUnprocessableEntity, "no Schema.org Recipe metadata was found on that page; you can add it manually instead")
+		case errors.As(err, &statusErr):
+			log.Printf("web: recipe import upstream status for %q: %v", req.URL, err)
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("could not import recipe: site returned HTTP %d", statusErr.StatusCode))
 		case errors.Is(err, recipe.ErrImportFailed):
-			writeJSONError(w, http.StatusBadGateway, err.Error())
+			log.Printf("web: recipe import failed for %q: %v", req.URL, err)
+			writeJSONError(w, http.StatusBadGateway, "could not fetch recipe from that URL")
 		default:
+			log.Printf("web: recipe import unexpected error for %q: %v", req.URL, err)
 			writeJSONError(w, http.StatusInternalServerError, "could not import recipe")
 		}
 		return
