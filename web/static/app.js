@@ -31,6 +31,23 @@
   const inviteEmailInput = document.getElementById("invite-email");
   const inviteSubmit = document.getElementById("invite-submit");
   const inviteFeedback = document.getElementById("invite-feedback");
+  const recipesBtn = document.getElementById("recipes-btn");
+  const recipesPanel = document.getElementById("recipes-panel");
+  const recipesList = document.getElementById("recipes-list");
+  const recipeImportForm = document.getElementById("recipe-import-form");
+  const recipeImportUrlInput = document.getElementById("recipe-import-url");
+  const recipeImportSubmit = document.getElementById("recipe-import-submit");
+  const recipeImportFeedback = document.getElementById("recipe-import-feedback");
+  const recipeForm = document.getElementById("recipe-form");
+  const recipeTitleInput = document.getElementById("recipe-title");
+  const recipePortionsInput = document.getElementById("recipe-portions");
+  const recipeDescriptionInput = document.getElementById("recipe-description");
+  const recipeIngredientsInput = document.getElementById("recipe-ingredients");
+  const recipeInstructionsInput = document.getElementById("recipe-instructions");
+  const recipeSatisfiesInput = document.getElementById("recipe-satisfies");
+  const recipeConflictsInput = document.getElementById("recipe-conflicts");
+  const recipeSubmit = document.getElementById("recipe-submit");
+  const recipeFeedback = document.getElementById("recipe-feedback");
   const preferencesBtn = document.getElementById("preferences-btn");
   const preferencesPanel = document.getElementById("preferences-panel");
   const preferencesList = document.getElementById("preferences-list");
@@ -192,12 +209,25 @@
     stapleFeedback.className = "feedback";
   }
 
+  function closeRecipesPanel() {
+    if (!recipesPanel) {
+      return;
+    }
+    recipesPanel.classList.add("hidden");
+    recipesBtn.setAttribute("aria-expanded", "false");
+    recipeImportFeedback.textContent = "";
+    recipeImportFeedback.className = "feedback";
+    recipeFeedback.textContent = "";
+    recipeFeedback.className = "feedback";
+  }
+
   function showSignIn() {
     chatView.classList.add("hidden");
     signinView.classList.remove("hidden");
     closeMembersPanel();
     closeProviderPanel();
     closePreferencesPanel();
+    closeRecipesPanel();
     clearChatError();
     clearMessages();
   }
@@ -511,6 +541,7 @@
     if (opening) {
       closeProviderPanel();
       closePreferencesPanel();
+      closeRecipesPanel();
     }
     membersPanel.classList.toggle("hidden", !opening);
     membersBtn.setAttribute("aria-expanded", String(opening));
@@ -727,6 +758,7 @@
       if (opening) {
         closeMembersPanel();
         closeProviderPanel();
+        closeRecipesPanel();
       }
       preferencesPanel.classList.toggle("hidden", !opening);
       preferencesBtn.setAttribute("aria-expanded", String(opening));
@@ -907,11 +939,266 @@
     }
   }
 
+  function parseCommaTags(raw) {
+    return raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function renderRecipes(recipes) {
+    recipesList.innerHTML = "";
+    if (!Array.isArray(recipes) || recipes.length === 0) {
+      const li = document.createElement("li");
+      li.className = "member-item muted";
+      li.textContent = "No recipes saved yet. Import one from a URL or add one below.";
+      recipesList.appendChild(li);
+      return;
+    }
+    recipes.forEach((rec) => {
+      const li = document.createElement("li");
+      li.className = "recipe-card";
+
+      const header = document.createElement("div");
+      header.className = "recipe-card-header";
+
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "recipe-card-title";
+      const badge = document.createElement("span");
+      badge.className = "pref-badge pref-badge-soft";
+      badge.textContent = (rec.source && rec.source.type) || "manual";
+      const titleEl = document.createElement("strong");
+      titleEl.textContent = rec.title;
+      const metaEl = document.createElement("span");
+      metaEl.className = "recipe-meta";
+      let meta = rec.portions + (rec.portions === 1 ? " serving" : " servings");
+      if (rec.source && rec.source.author) {
+        meta += " · " + rec.source.author;
+      }
+      metaEl.textContent = meta;
+      titleWrap.appendChild(badge);
+      titleWrap.appendChild(titleEl);
+      titleWrap.appendChild(metaEl);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "chip-remove";
+      removeBtn.setAttribute("aria-label", "Remove recipe " + rec.title);
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", async () => {
+        removeBtn.disabled = true;
+        try {
+          const res = await fetch("/api/recipes/" + encodeURIComponent(rec.id), {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          if (res.status === 401) {
+            showSignIn();
+            return;
+          }
+          if (res.ok) {
+            await loadRecipes();
+          } else {
+            removeBtn.disabled = false;
+          }
+        } catch {
+          removeBtn.disabled = false;
+        }
+      });
+
+      header.appendChild(titleWrap);
+      header.appendChild(removeBtn);
+      li.appendChild(header);
+
+      const details = document.createElement("details");
+      details.className = "recipe-details";
+      const summary = document.createElement("summary");
+      summary.textContent =
+        (rec.ingredients ? rec.ingredients.length : 0) +
+        " ingredients · " +
+        (rec.instructions ? rec.instructions.length : 0) +
+        " steps";
+      details.appendChild(summary);
+
+      if (rec.description) {
+        const desc = document.createElement("p");
+        desc.className = "recipe-desc";
+        desc.textContent = rec.description;
+        details.appendChild(desc);
+      }
+
+      if (Array.isArray(rec.ingredients) && rec.ingredients.length > 0) {
+        const ingList = document.createElement("ul");
+        ingList.className = "recipe-sublist";
+        rec.ingredients.forEach((ing) => {
+          const item = document.createElement("li");
+          const unitPart = ing.unit ? " " + ing.unit : "";
+          item.textContent = ing.quantity + unitPart + " " + ing.name;
+          ingList.appendChild(item);
+        });
+        details.appendChild(ingList);
+      }
+
+      if (Array.isArray(rec.instructions) && rec.instructions.length > 0) {
+        const stepList = document.createElement("ol");
+        stepList.className = "recipe-sublist";
+        rec.instructions.forEach((step) => {
+          const item = document.createElement("li");
+          item.textContent = step;
+          stepList.appendChild(item);
+        });
+        details.appendChild(stepList);
+      }
+
+      if (rec.source && rec.source.source_url) {
+        const srcP = document.createElement("p");
+        srcP.className = "recipe-source-url";
+        srcP.textContent = "Source: " + rec.source.source_url;
+        details.appendChild(srcP);
+      }
+
+      li.appendChild(details);
+      recipesList.appendChild(li);
+    });
+  }
+
+  async function loadRecipes() {
+    try {
+      const res = await fetch("/api/recipes", { credentials: "same-origin" });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      if (!res.ok) {
+        return;
+      }
+      const data = await res.json();
+      renderRecipes(data.recipes || []);
+    } catch {
+      // Ignore transient network errors.
+    }
+  }
+
+  if (recipesBtn) {
+    recipesBtn.addEventListener("click", () => {
+      const opening = recipesPanel.classList.contains("hidden");
+      if (opening) {
+        closeMembersPanel();
+        closeProviderPanel();
+        closePreferencesPanel();
+      }
+      recipesPanel.classList.toggle("hidden", !opening);
+      recipesBtn.setAttribute("aria-expanded", String(opening));
+      if (opening) {
+        loadRecipes();
+      }
+    });
+
+    recipeImportForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      recipeImportFeedback.textContent = "";
+      recipeImportFeedback.className = "feedback";
+
+      const url = recipeImportUrlInput.value.trim();
+      if (!url) {
+        recipeImportFeedback.textContent = "Please enter a recipe URL to import.";
+        recipeImportFeedback.classList.add("error");
+        return;
+      }
+
+      recipeImportSubmit.disabled = true;
+      recipeImportFeedback.textContent = "Importing recipe…";
+      try {
+        const res = await fetch("/api/recipes/import", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+        });
+        if (res.status === 401) {
+          showSignIn();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          recipeImportFeedback.textContent = data.error || "Could not import recipe.";
+          recipeImportFeedback.className = "feedback error";
+        } else {
+          recipeImportUrlInput.value = "";
+          const title = (data.recipe && data.recipe.title) || "Recipe";
+          recipeImportFeedback.textContent = 'Imported "' + title + '".';
+          recipeImportFeedback.className = "feedback success";
+          await loadRecipes();
+        }
+      } catch {
+        recipeImportFeedback.textContent = "Network error. Please try again.";
+        recipeImportFeedback.className = "feedback error";
+      } finally {
+        recipeImportSubmit.disabled = false;
+      }
+    });
+
+    recipeForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      recipeFeedback.textContent = "";
+      recipeFeedback.className = "feedback";
+
+      const title = recipeTitleInput.value.trim();
+      const portions = Number.parseInt(recipePortionsInput.value, 10) || 2;
+      const ingredients_text = recipeIngredientsInput.value.trim();
+      const instructions_text = recipeInstructionsInput.value.trim();
+      if (!title || !ingredients_text || !instructions_text) {
+        recipeFeedback.textContent = "Title, ingredients, and instructions are required.";
+        recipeFeedback.classList.add("error");
+        return;
+      }
+
+      recipeSubmit.disabled = true;
+      try {
+        const res = await fetch("/api/recipes", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title,
+            description: recipeDescriptionInput.value.trim(),
+            portions,
+            ingredients_text,
+            instructions_text,
+            satisfies: parseCommaTags(recipeSatisfiesInput.value),
+            conflicts: parseCommaTags(recipeConflictsInput.value),
+          }),
+        });
+        if (res.status === 401) {
+          showSignIn();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          recipeFeedback.textContent = data.error || "Could not save recipe.";
+          recipeFeedback.classList.add("error");
+        } else {
+          recipeForm.reset();
+          recipePortionsInput.value = "2";
+          recipeFeedback.textContent = 'Saved "' + title + '".';
+          recipeFeedback.classList.add("success");
+          await loadRecipes();
+        }
+      } catch {
+        recipeFeedback.textContent = "Network error. Please try again.";
+        recipeFeedback.classList.add("error");
+      } finally {
+        recipeSubmit.disabled = false;
+      }
+    });
+  }
+
   providerBtn.addEventListener("click", () => {
     const opening = providerPanel.classList.contains("hidden");
     if (opening) {
       closeMembersPanel();
       closePreferencesPanel();
+      closeRecipesPanel();
     }
     providerPanel.classList.toggle("hidden", !opening);
     providerBtn.setAttribute("aria-expanded", String(opening));

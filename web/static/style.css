@@ -270,7 +270,8 @@ body {
 }
 
 .members-panel,
-.preferences-panel {
+.preferences-panel,
+.recipes-panel {
   padding: 1rem 1.25rem;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
@@ -279,7 +280,8 @@ body {
   gap: 0.9rem;
 }
 
-.preferences-panel {
+.preferences-panel,
+.recipes-panel {
   max-height: 60vh;
   overflow-y: auto;
 }
@@ -287,13 +289,91 @@ body {
 .members-panel h2,
 .members-panel h3,
 .preferences-panel h2,
-.preferences-panel h3 {
+.preferences-panel h3,
+.recipes-panel h2,
+.recipes-panel h3 {
   margin: 0 0 0.45rem;
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.03em;
+}
+
+.recipe-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.55rem 0.75rem;
+  font-size: 0.875rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.recipe-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.recipe-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.recipe-meta {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.recipe-details summary,
+.recipe-add-details summary {
+  cursor: pointer;
+  font-size: 0.825rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.recipe-add-details > form {
+  margin-top: 0.65rem;
+}
+
+.recipe-desc,
+.recipe-source-url {
+  margin: 0.35rem 0;
+  font-size: 0.825rem;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.recipe-sublist {
+  margin: 0.35rem 0;
+  padding-left: 1.25rem;
+  font-size: 0.825rem;
+  line-height: 1.4;
+}
+
+.provider-field textarea {
+  width: 100%;
+  padding: 0.55rem 0.75rem;
+  font-size: 0.9rem;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  outline: none;
+  resize: vertical;
+}
+
+.provider-field textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(31, 111, 235, 0.15);
 }
 
 .preferences-list {
@@ -593,6 +673,7 @@ body {
   .message-list,
   .members-panel,
   .preferences-panel,
+  .recipes-panel,
   .provider-panel {
     padding-left: 1rem;
     padding-right: 1rem;

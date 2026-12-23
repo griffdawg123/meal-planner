@@ -101,12 +101,80 @@
           </div>
         </div>
         <div class="header-actions">
+          <button id="recipes-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="recipes-panel">Recipes</button>
           <button id="preferences-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="preferences-panel">Preferences</button>
           <button id="provider-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="provider-panel">Model</button>
           <button id="members-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="members-panel">Members</button>
           <button id="logout-btn" type="button" class="btn-secondary">Sign out</button>
         </div>
       </header>
+
+      <section id="recipes-panel" class="recipes-panel hidden" aria-label="Recipe book">
+        <div class="preferences-section">
+          <h2>Import recipe from URL</h2>
+          <form id="recipe-import-form" class="invite-form" novalidate>
+            <div class="invite-fields">
+              <label for="recipe-import-url" class="sr-only">Recipe URL</label>
+              <input
+                id="recipe-import-url"
+                name="url"
+                type="url"
+                placeholder="https://example.com/recipes/pasta"
+                required
+              >
+              <button id="recipe-import-submit" type="submit" class="btn-primary">Import</button>
+            </div>
+            <p id="recipe-import-feedback" class="feedback" role="status" aria-live="polite"></p>
+          </form>
+        </div>
+
+        <div class="preferences-section">
+          <h3>Household recipe book</h3>
+          <ul id="recipes-list" class="preferences-list"></ul>
+        </div>
+
+        <div class="preferences-section">
+          <details id="recipe-add-details" class="recipe-add-details">
+            <summary>Add recipe manually</summary>
+            <form id="recipe-form" class="preference-form" novalidate>
+              <div class="preference-grid">
+                <div class="provider-field">
+                  <label for="recipe-title">Title</label>
+                  <input id="recipe-title" name="title" type="text" placeholder="Weeknight Spaghetti" required>
+                </div>
+                <div class="provider-field">
+                  <label for="recipe-portions">Servings</label>
+                  <input id="recipe-portions" name="portions" type="number" min="1" step="1" value="2" required>
+                </div>
+                <div class="provider-field provider-field-wide">
+                  <label for="recipe-description">Description (optional)</label>
+                  <input id="recipe-description" name="description" type="text" placeholder="Quick garlic tomato pasta">
+                </div>
+                <div class="provider-field provider-field-wide">
+                  <label for="recipe-ingredients">Ingredients (one per line)</label>
+                  <textarea id="recipe-ingredients" name="ingredients_text" rows="4" placeholder="250 g spaghetti&#10;2 cans crushed tomatoes&#10;2 tbsp olive oil" required></textarea>
+                </div>
+                <div class="provider-field provider-field-wide">
+                  <label for="recipe-instructions">Instructions (one step per line)</label>
+                  <textarea id="recipe-instructions" name="instructions_text" rows="4" placeholder="Boil spaghetti in salted water.&#10;Simmer tomatoes with olive oil and toss with pasta." required></textarea>
+                </div>
+                <div class="provider-field">
+                  <label for="recipe-satisfies">Tags / cuisines (optional, comma-separated)</label>
+                  <input id="recipe-satisfies" name="satisfies" type="text" placeholder="italian, vegetarian">
+                </div>
+                <div class="provider-field">
+                  <label for="recipe-conflicts">Allergens / conflicts (optional, comma-separated)</label>
+                  <input id="recipe-conflicts" name="conflicts" type="text" placeholder="gluten, dairy">
+                </div>
+              </div>
+              <div class="provider-actions">
+                <button id="recipe-submit" type="submit" class="btn-primary">Save recipe</button>
+              </div>
+              <p id="recipe-feedback" class="feedback" role="status" aria-live="polite"></p>
+            </form>
+          </details>
+        </div>
+      </section>
 
       <section id="preferences-panel" class="preferences-panel hidden" aria-label="Preferences and staples">
         <div class="preferences-section">

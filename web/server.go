@@ -21,6 +21,7 @@ import (
 	"github.com/griffdawg123/meal-planner/auth"
 	"github.com/griffdawg123/meal-planner/household"
 	"github.com/griffdawg123/meal-planner/llm"
+	"github.com/griffdawg123/meal-planner/recipe"
 )
 
 // SessionCookieName is the HTTP cookie that carries the authenticated web session token.
@@ -80,6 +81,11 @@ type Config struct {
 	Auth *auth.Service
 	// Households provides household registration and member management.
 	Households *household.Service
+	// Recipes provides household-scoped recipe book CRUD.
+	Recipes *recipe.Service
+	// RecipeHTTPClient overrides the HTTP client used by POST /api/recipes/import. When nil,
+	// recipe.ImportFromURL uses its default bounded client.
+	RecipeHTTPClient *http.Client
 	// Database stores each household's web chat history. When nil, the chat endpoints return 503.
 	Database *sql.DB
 	// ProviderConfigs stores per-household model provider settings and the optional deployment default.
@@ -102,6 +108,8 @@ type Config struct {
 type Server struct {
 	auth               *auth.Service
 	households         *household.Service
+	recipes            *recipe.Service
+	recipeHTTPClient   *http.Client
 	database           *sql.DB
 	providerConfigs    *llm.ProviderConfigs
 	providerHTTPClient *http.Client
@@ -124,6 +132,8 @@ func NewServer(cfg Config) *Server {
 	s := &Server{
 		auth:               cfg.Auth,
 		households:         cfg.Households,
+		recipes:            cfg.Recipes,
+		recipeHTTPClient:   cfg.RecipeHTTPClient,
 		database:           cfg.Database,
 		providerConfigs:    cfg.ProviderConfigs,
 		providerHTTPClient: cfg.ProviderHTTPClient,
@@ -234,6 +244,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/staples", s.handleListStaples)
 	s.mux.HandleFunc("POST /api/staples", s.handleAddStaple)
 	s.mux.HandleFunc("DELETE /api/staples/{id}", s.handleDeleteStaple)
+	s.mux.HandleFunc("GET /api/recipes", s.handleListRecipes)
+	s.mux.HandleFunc("POST /api/recipes", s.handleCreateRecipe)
+	s.mux.HandleFunc("POST /api/recipes/import", s.handleImportRecipe)
+	s.mux.HandleFunc("DELETE /api/recipes/{id}", s.handleDeleteRecipe)
 	s.mux.HandleFunc("GET /api/provider", s.handleGetProvider)
 	s.mux.HandleFunc("PUT /api/provider", s.handlePutProvider)
 	s.mux.HandleFunc("DELETE /api/provider", s.handleDeleteProvider)
@@ -1213,6 +1227,256 @@ func (s *Server) handleDeleteStaple(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+type recipeIngredientPayload struct {
+	Name     string  `json:"name"`
+	Quantity float64 `json:"quantity"`
+	Unit     string  `json:"unit,omitempty"`
+}
+
+type recipeSourceResponse struct {
+	Type        string `json:"type"`
+	SourceURL   string `json:"source_url,omitempty"`
+	Author      string `json:"author,omitempty"`
+	Model       string `json:"model,omitempty"`
+	GeneratedAt string `json:"generated_at,omitempty"`
+}
+
+type recipeResponse struct {
+	ID           string                    `json:"id"`
+	HouseholdID  string                    `json:"household_id"`
+	Title        string                    `json:"title"`
+	Description  string                    `json:"description,omitempty"`
+	Portions     int                       `json:"portions"`
+	Ingredients  []recipeIngredientPayload `json:"ingredients"`
+	Instructions []string                  `json:"instructions"`
+	Satisfies    []string                  `json:"satisfies,omitempty"`
+	Conflicts    []string                  `json:"conflicts,omitempty"`
+	Source       recipeSourceResponse      `json:"source"`
+}
+
+func toRecipeResponse(r recipe.Recipe) recipeResponse {
+	ingredients := make([]recipeIngredientPayload, len(r.Ingredients))
+	for i, ing := range r.Ingredients {
+		ingredients[i] = recipeIngredientPayload{
+			Name:     ing.Name,
+			Quantity: ing.Quantity,
+			Unit:     ing.Unit,
+		}
+	}
+	return recipeResponse{
+		ID:           r.ID,
+		HouseholdID:  r.HouseholdID,
+		Title:        r.Title,
+		Description:  r.Description,
+		Portions:     r.Portions,
+		Ingredients:  ingredients,
+		Instructions: r.Instructions,
+		Satisfies:    r.Satisfies,
+		Conflicts:    r.Conflicts,
+		Source: recipeSourceResponse{
+			Type:        string(r.Source.Type),
+			SourceURL:   r.Source.SourceURL,
+			Author:      r.Source.Author,
+			Model:       r.Source.Model,
+			GeneratedAt: r.Source.GeneratedAt,
+		},
+	}
+}
+
+func (s *Server) handleListRecipes(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.recipes == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "recipe book is unavailable")
+		return
+	}
+
+	stored, err := s.recipes.List(r.Context(), principal.HouseholdID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list recipes")
+		return
+	}
+	result := make([]recipeResponse, 0, len(stored))
+	for _, rec := range stored {
+		result = append(result, toRecipeResponse(rec))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"recipes": result,
+	})
+}
+
+func (s *Server) handleCreateRecipe(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.recipes == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "recipe book is unavailable")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		Title            string                    `json:"title"`
+		Description      string                    `json:"description"`
+		Portions         int                       `json:"portions"`
+		Ingredients      []recipeIngredientPayload `json:"ingredients"`
+		IngredientsText  string                    `json:"ingredients_text"`
+		Instructions     []string                  `json:"instructions"`
+		InstructionsText string                    `json:"instructions_text"`
+		Satisfies        []string                  `json:"satisfies"`
+		Conflicts        []string                  `json:"conflicts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	ingredients := make([]recipe.Ingredient, 0, len(req.Ingredients))
+	for _, ing := range req.Ingredients {
+		ingredients = append(ingredients, recipe.Ingredient{
+			Name:     ing.Name,
+			Quantity: ing.Quantity,
+			Unit:     ing.Unit,
+		})
+	}
+	if len(ingredients) == 0 && strings.TrimSpace(req.IngredientsText) != "" {
+		for _, line := range strings.Split(req.IngredientsText, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			ingredients = append(ingredients, recipe.ParseIngredientLine(trimmed))
+		}
+	}
+
+	instructions := req.Instructions
+	if len(instructions) == 0 && strings.TrimSpace(req.InstructionsText) != "" {
+		for _, line := range strings.Split(req.InstructionsText, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			instructions = append(instructions, trimmed)
+		}
+	}
+
+	portions := req.Portions
+	if portions == 0 {
+		portions = 2
+	}
+
+	stored, err := s.recipes.Create(r.Context(), principal.HouseholdID, recipe.Recipe{
+		Title:        req.Title,
+		Description:  req.Description,
+		Portions:     portions,
+		Ingredients:  ingredients,
+		Instructions: instructions,
+		Satisfies:    filterNonEmptyStrings(req.Satisfies),
+		Conflicts:    filterNonEmptyStrings(req.Conflicts),
+		Source:       recipe.Source{Type: recipe.Manual},
+	})
+	if err != nil {
+		if errors.Is(err, recipe.ErrInvalidInput) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not save recipe")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"recipe": toRecipeResponse(stored),
+	})
+}
+
+func (s *Server) handleImportRecipe(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.recipes == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "recipe book is unavailable")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	imported, err := recipe.ImportFromURL(r.Context(), req.URL, s.recipeHTTPClient)
+	if err != nil {
+		switch {
+		case errors.Is(err, recipe.ErrInvalidInput):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, recipe.ErrNoRecipeMetadata):
+			writeJSONError(w, http.StatusUnprocessableEntity, "no Schema.org Recipe metadata was found on that page; you can add it manually instead")
+		case errors.Is(err, recipe.ErrImportFailed):
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "could not import recipe")
+		}
+		return
+	}
+
+	stored, err := s.recipes.Create(r.Context(), principal.HouseholdID, imported)
+	if err != nil {
+		if errors.Is(err, recipe.ErrInvalidInput) {
+			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not save imported recipe")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"recipe": toRecipeResponse(stored),
+	})
+}
+
+func (s *Server) handleDeleteRecipe(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.recipes == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "recipe book is unavailable")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "recipe ID is required")
+		return
+	}
+	if err := s.recipes.Delete(r.Context(), principal.HouseholdID, id); err != nil {
+		if errors.Is(err, recipe.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "recipe not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not delete recipe")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func filterNonEmptyStrings(values []string) []string {
+	var out []string
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {
