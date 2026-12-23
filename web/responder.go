@@ -326,13 +326,13 @@ func (r *HouseholdResponder) tryLLMFallback(ctx context.Context, principal auth.
 		if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
 			return formatHouseholdError(err), true
 		}
-		meal := r.resolveMeal(ctx, principal.HouseholdID, rep.Request)
-		if err := r.planner.ReviseDinner(ctx, principal.HouseholdID, rep.Night, meal); err != nil {
-			return formatHouseholdError(err), true
-		}
-		return fmt.Sprintf("Updated %s to %s.", rep.Night, meal.Title), true
+		reply := r.applyDinnerReplacement(ctx, principal.HouseholdID, rep.Night, rep.Request, provider)
+		return reply, true
 
 	default:
+		if assistant, ok := provider.(llm.PlanningAssistant); ok {
+			return r.handlePlanDiscussion(ctx, principal, message, sender, members, assistant), true
+		}
 		return unknownRequestReply(), true
 	}
 }
@@ -348,7 +348,7 @@ func helpText() string {
 		"- shopping list / add <item> / check <item> / clear shopping list (manage shopping list)"
 }
 
-func (r *HouseholdResponder) handleCreatePlan(ctx context.Context, principal auth.Principal, _ string) (string, error) {
+func (r *HouseholdResponder) handleCreatePlan(ctx context.Context, principal auth.Principal, guidance string) (string, error) {
 	if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
 		return formatHouseholdError(err), nil
 	}
@@ -357,6 +357,10 @@ func (r *HouseholdResponder) handleCreatePlan(ctx context.Context, principal aut
 	nights := make([]string, 7)
 	for i := range nights {
 		nights[i] = start.AddDate(0, 0, i).Format(time.DateOnly)
+	}
+
+	if assistant := r.resolvePlanningAssistant(ctx, principal.HouseholdID); assistant != nil {
+		return r.handleIntelligentCreatePlan(ctx, principal.HouseholdID, nights, guidance, assistant), nil
 	}
 
 	candidates := r.planCandidates(ctx, principal.HouseholdID)
@@ -374,6 +378,342 @@ func (r *HouseholdResponder) handleCreatePlan(ctx context.Context, principal aut
 		}
 	}
 	return FormatDraftPlan(draft), nil
+}
+
+func (r *HouseholdResponder) resolvePlanningAssistant(ctx context.Context, householdID string) llm.PlanningAssistant {
+	if r.resolveProvider == nil {
+		return nil
+	}
+	provider, err := r.resolveProvider(ctx, householdID)
+	if err != nil || provider == nil {
+		return nil
+	}
+	assistant, _ := provider.(llm.PlanningAssistant)
+	return assistant
+}
+
+func (r *HouseholdResponder) handleIntelligentCreatePlan(ctx context.Context, householdID string, nights []string, guidance string, assistant llm.PlanningAssistant) string {
+	weekCtx, err := r.buildWeekContext(ctx, householdID, nights)
+	if err != nil {
+		return formatHouseholdError(err)
+	}
+	currentDraft, _ := r.households.DraftDinners(ctx, householdID)
+	req := llm.PlanWeekRequest{
+		Nights:         weekCtx,
+		CurrentDraft:   currentDraft,
+		StoredRecipes:  r.storedRecipeMeals(ctx, householdID),
+		RecentMessages: r.recentChatTurns(ctx, householdID, 10),
+		Guidance:       strings.TrimSpace(guidance),
+	}
+
+	proposal, err := assistant.PlanWeek(ctx, req)
+	if err != nil {
+		return r.formatLLMFailureReply(ctx, householdID, err)
+	}
+	if err := llm.ValidatePlanWeek(req, proposal); err != nil {
+		return r.formatLLMFailureReply(ctx, householdID, err)
+	}
+
+	byNight := make(map[string]llm.PlannedDinner, len(proposal.Dinners))
+	for _, d := range proposal.Dinners {
+		byNight[d.Night] = d
+	}
+	meals := make([]household.Meal, len(nights))
+	for i, night := range nights {
+		meals[i] = byNight[night].Meal()
+	}
+
+	savedMeals, err := r.planner.ApplyDraftPlan(ctx, householdID, nights, meals)
+	if err != nil {
+		return formatHouseholdError(err)
+	}
+
+	draft := make([]household.DraftDinner, len(savedMeals))
+	for i, m := range savedMeals {
+		draft[i] = household.DraftDinner{
+			Night:       nights[i],
+			Title:       m.Title,
+			Description: m.Description,
+		}
+	}
+	if note := strings.TrimSpace(proposal.Reply); note != "" {
+		return note + "\n\n" + FormatDraftPlan(draft)
+	}
+	return FormatDraftPlan(draft)
+}
+
+func (r *HouseholdResponder) applyDinnerReplacement(ctx context.Context, householdID, night, request string, provider llm.Provider) string {
+	// If the member named a stored recipe directly or supplied explicit conflict tags, apply it
+	// directly without an extra model round-trip.
+	if meal, exact := r.matchDirectMeal(ctx, householdID, request); exact {
+		if err := r.planner.ReviseDinner(ctx, householdID, night, meal); err != nil {
+			return formatHouseholdError(err)
+		}
+		return fmt.Sprintf("Updated %s to %s.", night, meal.Title)
+	}
+
+	assistant, hasAssistant := provider.(llm.PlanningAssistant)
+	if !hasAssistant || assistant == nil {
+		assistant = r.resolvePlanningAssistant(ctx, householdID)
+	}
+	if assistant == nil {
+		meal := r.resolveMeal(ctx, householdID, request)
+		if err := r.planner.ReviseDinner(ctx, householdID, night, meal); err != nil {
+			return formatHouseholdError(err)
+		}
+		return fmt.Sprintf("Updated %s to %s.", night, meal.Title)
+	}
+
+	currentDraft, err := r.households.DraftDinners(ctx, householdID)
+	if err != nil {
+		return formatHouseholdError(err)
+	}
+	var (
+		currentDinner household.DraftDinner
+		otherDinners  []household.DraftDinner
+		foundNight    bool
+	)
+	for _, d := range currentDraft {
+		if d.Night == night {
+			currentDinner = d
+			foundNight = true
+		} else {
+			otherDinners = append(otherDinners, d)
+		}
+	}
+	if !foundNight {
+		return formatHouseholdError(household.ErrNightNotDrafted)
+	}
+
+	weekCtx, err := r.buildWeekContext(ctx, householdID, []string{night})
+	if err != nil {
+		return formatHouseholdError(err)
+	}
+	req := llm.ReplacementRequest{
+		Night:          weekCtx[0],
+		CurrentDinner:  currentDinner,
+		OtherDinners:   otherDinners,
+		StoredRecipes:  r.storedRecipeMeals(ctx, householdID),
+		RecentMessages: r.recentChatTurns(ctx, householdID, 10),
+		Request:        request,
+	}
+
+	proposal, err := assistant.SuggestReplacement(ctx, req)
+	if err != nil {
+		return r.formatLLMFailureReply(ctx, householdID, err)
+	}
+	if err := llm.ValidateReplacement(req, proposal); err != nil {
+		return r.formatLLMFailureReply(ctx, householdID, err)
+	}
+	if err := r.planner.ReviseDinner(ctx, householdID, night, proposal.Meal); err != nil {
+		return formatHouseholdError(err)
+	}
+	if note := strings.TrimSpace(proposal.Reply); note != "" {
+		return note
+	}
+	if desc := strings.TrimSpace(proposal.Meal.Description); desc != "" {
+		return fmt.Sprintf("Updated %s to %s — %s", night, proposal.Meal.Title, desc)
+	}
+	return fmt.Sprintf("Updated %s to %s.", night, proposal.Meal.Title)
+}
+
+func (r *HouseholdResponder) handlePlanDiscussion(ctx context.Context, principal auth.Principal, message string, sender household.Member, members []household.Member, assistant llm.PlanningAssistant) string {
+	currentDraft, err := r.households.DraftDinners(ctx, principal.HouseholdID)
+	if err != nil {
+		return formatHouseholdError(err)
+	}
+	today := r.currentTime().UTC().Format(time.DateOnly)
+
+	nights := make([]string, 0, len(currentDraft))
+	for _, d := range currentDraft {
+		nights = append(nights, d.Night)
+	}
+	if len(nights) == 0 {
+		start := r.currentTime().UTC()
+		for i := range 7 {
+			nights = append(nights, start.AddDate(0, 0, i).Format(time.DateOnly))
+		}
+	}
+	weekCtx, err := r.buildWeekContext(ctx, principal.HouseholdID, nights)
+	if err != nil {
+		return formatHouseholdError(err)
+	}
+
+	req := llm.PlanDiscussionRequest{
+		Message:        message,
+		Today:          today,
+		Sender:         sender,
+		Members:        members,
+		CurrentDraft:   currentDraft,
+		WeekContext:    weekCtx,
+		StoredRecipes:  r.storedRecipeMeals(ctx, principal.HouseholdID),
+		RecentMessages: r.recentChatTurns(ctx, principal.HouseholdID, 10),
+	}
+
+	discReply, err := assistant.DiscussPlan(ctx, req)
+	if err != nil {
+		return r.formatLLMFailureReply(ctx, principal.HouseholdID, err)
+	}
+	if err := llm.ValidatePlanDiscussion(req, discReply); err != nil {
+		return r.formatLLMFailureReply(ctx, principal.HouseholdID, err)
+	}
+
+	if len(discReply.Updates) > 0 {
+		if err := r.households.AuthorizeMember(ctx, principal.HouseholdID, principal.MemberID); err != nil {
+			return formatHouseholdError(err)
+		}
+		draftNights := make(map[string]bool, len(currentDraft))
+		for _, d := range currentDraft {
+			draftNights[d.Night] = true
+		}
+		for _, u := range discReply.Updates {
+			if !draftNights[u.Night] {
+				return formatHouseholdError(household.ErrNightNotDrafted)
+			}
+		}
+		for _, u := range discReply.Updates {
+			if err := r.planner.ReviseDinner(ctx, principal.HouseholdID, u.Night, u.Meal()); err != nil {
+				return formatHouseholdError(err)
+			}
+		}
+		updatedDraft, err := r.households.DraftDinners(ctx, principal.HouseholdID)
+		if err == nil && len(updatedDraft) > 0 {
+			return strings.TrimSpace(discReply.Reply) + "\n\n" + FormatDraftPlan(updatedDraft)
+		}
+	}
+
+	return strings.TrimSpace(discReply.Reply)
+}
+
+func (r *HouseholdResponder) buildWeekContext(ctx context.Context, householdID string, nights []string) ([]llm.NightContext, error) {
+	if len(nights) == 0 {
+		return nil, nil
+	}
+	members, err := r.households.ListMembers(ctx, householdID)
+	if err != nil {
+		return nil, err
+	}
+	minNight, maxNight := nights[0], nights[0]
+	for _, n := range nights[1:] {
+		if n < minNight {
+			minNight = n
+		}
+		if n > maxNight {
+			maxNight = n
+		}
+	}
+	awayRows, err := r.households.ListAwayNights(ctx, householdID, minNight, maxNight)
+	if err != nil {
+		return nil, err
+	}
+	awayByNight := make(map[string]map[string]bool)
+	for _, a := range awayRows {
+		if awayByNight[a.Night] == nil {
+			awayByNight[a.Night] = make(map[string]bool)
+		}
+		awayByNight[a.Night][a.MemberID] = true
+	}
+
+	out := make([]llm.NightContext, 0, len(nights))
+	for _, night := range nights {
+		prefs, err := r.households.NightPreferences(ctx, householdID, night)
+		if err != nil {
+			return nil, err
+		}
+		weekday := ""
+		if t, err := time.Parse(time.DateOnly, night); err == nil {
+			weekday = t.Weekday().String()
+		}
+		var attending, away []string
+		for _, m := range members {
+			if awayByNight[night][m.ID] {
+				away = append(away, m.Name)
+			} else {
+				attending = append(attending, m.Name)
+			}
+		}
+		out = append(out, llm.NightContext{
+			Night:            night,
+			Weekday:          weekday,
+			AttendingMembers: attending,
+			AwayMembers:      away,
+			HardConstraints:  prefs.HardConstraints,
+			SoftPreferences:  prefs.SoftPreferences,
+		})
+	}
+	return out, nil
+}
+
+func (r *HouseholdResponder) storedRecipeMeals(ctx context.Context, householdID string) []household.Meal {
+	if r.recipes == nil {
+		return nil
+	}
+	stored, err := r.recipes.List(ctx, householdID)
+	if err != nil {
+		return nil
+	}
+	meals := make([]household.Meal, 0, len(stored))
+	for _, rec := range stored {
+		meals = append(meals, household.Meal{
+			Title:       rec.Title,
+			Description: rec.Description,
+			Satisfies:   append([]string(nil), rec.Satisfies...),
+			Conflicts:   append([]string(nil), rec.Conflicts...),
+		})
+	}
+	return meals
+}
+
+func (r *HouseholdResponder) recentChatTurns(ctx context.Context, householdID string, limit int) []llm.ChatTurn {
+	if r.database == nil || limit <= 0 {
+		return nil
+	}
+	rows, err := r.database.QueryContext(ctx, `
+		SELECT role, content
+		FROM web_chat_message
+		WHERE household_id = ?
+		ORDER BY rowid DESC
+		LIMIT ?
+	`, householdID, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var reversed []llm.ChatTurn
+	for rows.Next() {
+		var turn llm.ChatTurn
+		if err := rows.Scan(&turn.Role, &turn.Content); err != nil {
+			return nil
+		}
+		reversed = append(reversed, turn)
+	}
+	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
+		reversed[i], reversed[j] = reversed[j], reversed[i]
+	}
+	return reversed
+}
+
+func (r *HouseholdResponder) matchDirectMeal(ctx context.Context, householdID, spec string) (household.Meal, bool) {
+	title := strings.TrimSpace(spec)
+	// Explicit inline conflict tags "(peanuts, dairy)" are always treated as a direct meal spec.
+	if open := strings.LastIndex(title, "("); open > 0 && strings.HasSuffix(title, ")") {
+		return r.resolveMeal(ctx, householdID, spec), true
+	}
+	if r.recipes != nil {
+		if stored, err := r.recipes.List(ctx, householdID); err == nil {
+			for _, rec := range stored {
+				if strings.EqualFold(strings.TrimSpace(rec.Title), title) {
+					return household.Meal{
+						Title:       rec.Title,
+						Description: rec.Description,
+						Satisfies:   append([]string(nil), rec.Satisfies...),
+						Conflicts:   append([]string(nil), rec.Conflicts...),
+					}, true
+				}
+			}
+		}
+	}
+	return household.Meal{}, false
 }
 
 func (r *HouseholdResponder) planCandidates(ctx context.Context, householdID string) []household.Meal {
@@ -562,11 +902,7 @@ func (r *HouseholdResponder) handleReplaceDinner(ctx context.Context, principal 
 		return formatHouseholdError(err), nil
 	}
 
-	meal := r.resolveMeal(ctx, principal.HouseholdID, rest)
-	if err := r.planner.ReviseDinner(ctx, principal.HouseholdID, night, meal); err != nil {
-		return formatHouseholdError(err), nil
-	}
-	return fmt.Sprintf("Updated %s to %s.", night, meal.Title), nil
+	return r.applyDinnerReplacement(ctx, principal.HouseholdID, night, rest, nil), nil
 }
 
 func (r *HouseholdResponder) resolveMeal(ctx context.Context, householdID, spec string) household.Meal {

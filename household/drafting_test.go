@@ -597,3 +597,57 @@ func TestPlannerConfirmPlan(t *testing.T) {
 		}
 	})
 }
+
+func TestPlannerApplyDraftPlan(t *testing.T) {
+	ctx := context.Background()
+	service := household.NewService(newTestDatabase(t))
+	created, err := service.CreateHousehold(ctx, "Home", "Australia/Melbourne", "Alex")
+	if err != nil {
+		t.Fatalf("create household: %v", err)
+	}
+	if _, err := service.AddPreference(ctx, created.ID, "", sql.NullInt16{}, "peanuts", household.Allergy, household.Hard); err != nil {
+		t.Fatalf("add allergy: %v", err)
+	}
+
+	var published []household.DraftPlanCreated
+	var events household.DraftPlanEvents
+	events.Subscribe(func(_ context.Context, ev household.DraftPlanCreated) error {
+		published = append(published, ev)
+		return nil
+	})
+	planner := household.NewPlanner(service, &events)
+
+	// Rejects hard-constraint violation without storing or publishing anything.
+	_, err = planner.ApplyDraftPlan(ctx, created.ID,
+		[]string{"2026-12-23", "2026-12-24"},
+		[]household.Meal{
+			{Title: "Tomato Pasta", Description: "Safe"},
+			{Title: "Peanut Satay", Description: "Unsafe", Conflicts: []string{"peanuts"}},
+		},
+	)
+	if !errors.Is(err, household.ErrHardConstraint) {
+		t.Fatalf("ApplyDraftPlan unsafe: got %v, want ErrHardConstraint", err)
+	}
+	if len(published) != 0 {
+		t.Fatalf("published events after rejected plan = %d, want 0", len(published))
+	}
+
+	// Stores and publishes valid meals.
+	saved, err := planner.ApplyDraftPlan(ctx, created.ID,
+		[]string{"2026-12-23", "2026-12-24"},
+		[]household.Meal{
+			{Title: "Tomato Pasta", Description: "Simple pasta"},
+			{Title: "Black Bean Tacos", Description: "Warm tacos"},
+		},
+	)
+	if err != nil {
+		t.Fatalf("ApplyDraftPlan valid: %v", err)
+	}
+	if len(saved) != 2 || len(published) != 1 {
+		t.Fatalf("saved=%d published=%d, want 2 and 1", len(saved), len(published))
+	}
+	stored, err := service.DraftDinners(ctx, created.ID)
+	if err != nil || len(stored) != 2 || stored[0].Title != "Tomato Pasta" || stored[1].Title != "Black Bean Tacos" {
+		t.Fatalf("stored draft dinners = %+v, err = %v", stored, err)
+	}
+}

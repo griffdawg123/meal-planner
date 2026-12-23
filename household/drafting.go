@@ -83,6 +83,59 @@ func (p *Planner) CreateDraftPlan(ctx context.Context, householdID string, night
 	return dinners, nil
 }
 
+// ApplyDraftPlan validates an explicit per-night list of proposed meals against each night's hard
+// constraints for householdID, replaces the household's stored draft dinners, and publishes
+// DraftPlanCreated to every subscriber. Duplicate nights, mismatched slice lengths, blank titles,
+// or invalid dates return ErrInvalidInput; any meal breaking a present member's hard constraint
+// returns ErrHardConstraint with nothing stored or published.
+func (p *Planner) ApplyDraftPlan(ctx context.Context, householdID string, nights []string, meals []Meal) ([]Meal, error) {
+	if len(nights) == 0 || len(nights) != len(meals) {
+		return nil, fmt.Errorf("%w: nights (%d) and meals (%d) must be non-empty and equal length", ErrInvalidInput, len(nights), len(meals))
+	}
+	seen := make(map[string]struct{}, len(nights))
+	for i, night := range nights {
+		if err := validateNight(night); err != nil {
+			return nil, err
+		}
+		if _, dup := seen[night]; dup {
+			return nil, fmt.Errorf("%w: duplicate night %q", ErrInvalidInput, night)
+		}
+		seen[night] = struct{}{}
+		if strings.TrimSpace(meals[i].Title) == "" {
+			return nil, fmt.Errorf("%w: meal on %s has no title", ErrInvalidInput, night)
+		}
+	}
+
+	event := DraftPlanCreated{HouseholdID: householdID, Dinners: make([]DraftDinner, 0, len(nights))}
+	normalized := make([]Meal, len(meals))
+	for i, night := range nights {
+		resolved, err := p.households.NightPreferences(ctx, householdID, night)
+		if err != nil {
+			return nil, err
+		}
+		if Blocked(meals[i], resolved.HardConstraints) {
+			return nil, fmt.Errorf("%w: %q on %s", ErrHardConstraint, meals[i].Title, night)
+		}
+		cleaned := meals[i]
+		cleaned.Title = strings.TrimSpace(cleaned.Title)
+		cleaned.Description = strings.TrimSpace(cleaned.Description)
+		normalized[i] = cleaned
+		event.Dinners = append(event.Dinners, DraftDinner{
+			Night:       night,
+			Title:       cleaned.Title,
+			Description: cleaned.Description,
+		})
+	}
+
+	if err := p.households.ReplaceDraftDinners(ctx, householdID, event.Dinners...); err != nil {
+		return nil, err
+	}
+	if err := p.events.Publish(ctx, event); err != nil {
+		return normalized, fmt.Errorf("publish draft plan for household %q: %w", householdID, err)
+	}
+	return normalized, nil
+}
+
 // ReviseDinner replaces one night's dinner with meal, as when a member asks for a different dinner.
 // The meal's title and description are stored with surrounding whitespace trimmed.
 //

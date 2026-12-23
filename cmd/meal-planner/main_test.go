@@ -284,3 +284,68 @@ func TestWebServerPlanConfirmationGeneratesPersistedShoppingList(t *testing.T) {
 		t.Errorf("second confirm plan = %q, want already confirmed", got)
 	}
 }
+
+func TestWebServerPlanWeekDoesNotDuplicateDraftMessage(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(llm.ProviderBaseURLEnv, "")
+	t.Setenv(llm.ProviderModelEnv, "")
+	t.Setenv(llm.ProviderAPIKeyEnv, "")
+	t.Setenv(llm.ProviderAPIKeyFileEnv, "")
+
+	database := openTestDB(t)
+	srv, err := newWebServer(database, web.LoggingMagicLinkSender)
+	if err != nil {
+		t.Fatalf("newWebServer: %v", err)
+	}
+
+	households := household.NewService(database)
+	authentication := auth.NewService(database)
+	hh, err := households.CreateHousehold(ctx, "Home", "Australia/Melbourne", "Alice")
+	if err != nil {
+		t.Fatalf("create household: %v", err)
+	}
+	if err := authentication.LinkEmail(ctx, hh.ID, hh.CreatorID, "alice@example.com"); err != nil {
+		t.Fatalf("link email: %v", err)
+	}
+	link, err := authentication.RequestMagicLink(ctx, "alice@example.com")
+	if err != nil {
+		t.Fatalf("request magic link: %v", err)
+	}
+	session, err := authentication.VerifyMagicLink(ctx, link)
+	if err != nil {
+		t.Fatalf("verify magic link: %v", err)
+	}
+	cookie := &http.Cookie{Name: web.SessionCookieName, Value: session.Token}
+
+	chatReq := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"message":"plan week"}`))
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatReq.AddCookie(cookie)
+	chatRec := httptest.NewRecorder()
+	srv.ServeHTTP(chatRec, chatReq)
+	if chatRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/chat plan week: status %d: %s", chatRec.Code, chatRec.Body.String())
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/messages", nil)
+	listReq.AddCookie(cookie)
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/messages: status %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var out struct {
+		Messages []web.Message `json:"messages"`
+	}
+	if err := json.NewDecoder(listRec.Body).Decode(&out); err != nil {
+		t.Fatalf("decode messages: %v", err)
+	}
+	if len(out.Messages) != 2 {
+		t.Fatalf("GET /api/messages returned %d messages, want 2: %+v", len(out.Messages), out.Messages)
+	}
+	if out.Messages[0].Role != "user" || out.Messages[0].Content != "plan week" {
+		t.Errorf("message[0] = %+v, want user 'plan week'", out.Messages[0])
+	}
+	if out.Messages[1].Role != "assistant" || !strings.HasPrefix(out.Messages[1].Content, "Current draft plan:") {
+		t.Errorf("message[1] = %+v, want assistant draft plan", out.Messages[1])
+	}
+}

@@ -155,6 +155,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // errNoChatStore is returned when the Server has no Database to store chat history in.
 var errNoChatStore = errors.New("web: chat history storage is not configured")
 
+type interactiveChatKey struct{}
+
+// IsInteractiveChat reports whether ctx belongs to an interactive POST /api/chat request, so
+// out-of-band DraftPlanCreated subscribers can avoid duplicating the assistant reply that
+// handleChat already stores.
+func IsInteractiveChat(ctx context.Context) bool {
+	v, _ := ctx.Value(interactiveChatKey{}).(bool)
+	return v
+}
+
+func withInteractiveChat(ctx context.Context) context.Context {
+	return context.WithValue(ctx, interactiveChatKey{}, true)
+}
+
 // PostAssistantMessage appends an assistant message to householdID's web chat thread, such as a
 // newly generated weekly draft plan.
 func (s *Server) PostAssistantMessage(ctx context.Context, householdID, content string) error {
@@ -499,8 +513,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	chatCtx := withInteractiveChat(r.Context())
 	if stream, ok := newChatEventStream(w, r); ok {
-		ctx := llm.WithProgress(r.Context(), stream.progress)
+		ctx := llm.WithProgress(chatCtx, stream.progress)
 		replyText, err := s.responder.Respond(ctx, principal, content)
 		if err != nil {
 			stream.send("error", map[string]string{"error": "could not generate reply"})
@@ -516,7 +531,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	replyText, err := s.responder.Respond(r.Context(), principal, content)
+	replyText, err := s.responder.Respond(chatCtx, principal, content)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "could not generate reply")
 		return
