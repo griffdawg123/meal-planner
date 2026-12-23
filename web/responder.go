@@ -360,7 +360,9 @@ func (r *HouseholdResponder) handleCreatePlan(ctx context.Context, principal aut
 	}
 
 	if assistant := r.resolvePlanningAssistant(ctx, principal.HouseholdID); assistant != nil {
-		return r.handleIntelligentCreatePlan(ctx, principal.HouseholdID, nights, guidance, assistant), nil
+		if reply, ok := r.handleIntelligentCreatePlan(ctx, principal.HouseholdID, nights, guidance, assistant); ok {
+			return reply, nil
+		}
 	}
 
 	candidates := r.planCandidates(ctx, principal.HouseholdID)
@@ -392,26 +394,37 @@ func (r *HouseholdResponder) resolvePlanningAssistant(ctx context.Context, house
 	return assistant
 }
 
-func (r *HouseholdResponder) handleIntelligentCreatePlan(ctx context.Context, householdID string, nights []string, guidance string, assistant llm.PlanningAssistant) string {
+func (r *HouseholdResponder) handleIntelligentCreatePlan(ctx context.Context, householdID string, nights []string, guidance string, assistant llm.PlanningAssistant) (string, bool) {
 	weekCtx, err := r.buildWeekContext(ctx, householdID, nights)
 	if err != nil {
-		return formatHouseholdError(err)
+		log.Printf("web: build week context for PlanWeek (household=%s): %v; falling back to deterministic planner", householdID, err)
+		return "", false
 	}
 	currentDraft, _ := r.households.DraftDinners(ctx, householdID)
+	storedMeals := r.storedRecipeMeals(ctx, householdID)
 	req := llm.PlanWeekRequest{
 		Nights:         weekCtx,
 		CurrentDraft:   currentDraft,
-		StoredRecipes:  r.storedRecipeMeals(ctx, householdID),
+		StoredRecipes:  storedMeals,
 		RecentMessages: r.recentChatTurns(ctx, householdID, 10),
 		Guidance:       strings.TrimSpace(guidance),
 	}
 
 	proposal, err := assistant.PlanWeek(ctx, req)
 	if err != nil {
-		return r.formatLLMFailureReply(ctx, householdID, err)
+		log.Printf("web: llm PlanWeek failed (household=%s): %v; falling back to deterministic planner", householdID, err)
+		return "", false
+	}
+	for i := range proposal.Dinners {
+		enriched := enrichMealFromStoredRecipes(proposal.Dinners[i].Meal(), storedMeals)
+		proposal.Dinners[i].Title = enriched.Title
+		proposal.Dinners[i].Description = enriched.Description
+		proposal.Dinners[i].Satisfies = enriched.Satisfies
+		proposal.Dinners[i].Conflicts = enriched.Conflicts
 	}
 	if err := llm.ValidatePlanWeek(req, proposal); err != nil {
-		return r.formatLLMFailureReply(ctx, householdID, err)
+		log.Printf("web: llm PlanWeek validation failed (household=%s): %v; falling back to deterministic planner", householdID, err)
+		return "", false
 	}
 
 	byNight := make(map[string]llm.PlannedDinner, len(proposal.Dinners))
@@ -425,7 +438,8 @@ func (r *HouseholdResponder) handleIntelligentCreatePlan(ctx context.Context, ho
 
 	savedMeals, err := r.planner.ApplyDraftPlan(ctx, householdID, nights, meals)
 	if err != nil {
-		return formatHouseholdError(err)
+		log.Printf("web: ApplyDraftPlan failed (household=%s): %v; falling back to deterministic planner", householdID, err)
+		return "", false
 	}
 
 	draft := make([]household.DraftDinner, len(savedMeals))
@@ -437,9 +451,9 @@ func (r *HouseholdResponder) handleIntelligentCreatePlan(ctx context.Context, ho
 		}
 	}
 	if note := strings.TrimSpace(proposal.Reply); note != "" {
-		return note + "\n\n" + FormatDraftPlan(draft)
+		return note + "\n\n" + FormatDraftPlan(draft), true
 	}
-	return FormatDraftPlan(draft)
+	return FormatDraftPlan(draft), true
 }
 
 func (r *HouseholdResponder) applyDinnerReplacement(ctx context.Context, householdID, night, request string, provider llm.Provider) string {
@@ -489,11 +503,12 @@ func (r *HouseholdResponder) applyDinnerReplacement(ctx context.Context, househo
 	if err != nil {
 		return formatHouseholdError(err)
 	}
+	storedMeals := r.storedRecipeMeals(ctx, householdID)
 	req := llm.ReplacementRequest{
 		Night:          weekCtx[0],
 		CurrentDinner:  currentDinner,
 		OtherDinners:   otherDinners,
-		StoredRecipes:  r.storedRecipeMeals(ctx, householdID),
+		StoredRecipes:  storedMeals,
 		RecentMessages: r.recentChatTurns(ctx, householdID, 10),
 		Request:        request,
 	}
@@ -502,6 +517,7 @@ func (r *HouseholdResponder) applyDinnerReplacement(ctx context.Context, househo
 	if err != nil {
 		return r.formatLLMFailureReply(ctx, householdID, err)
 	}
+	proposal.Meal = enrichMealFromStoredRecipes(proposal.Meal, storedMeals)
 	if err := llm.ValidateReplacement(req, proposal); err != nil {
 		return r.formatLLMFailureReply(ctx, householdID, err)
 	}
@@ -539,6 +555,7 @@ func (r *HouseholdResponder) handlePlanDiscussion(ctx context.Context, principal
 		return formatHouseholdError(err)
 	}
 
+	storedMeals := r.storedRecipeMeals(ctx, principal.HouseholdID)
 	req := llm.PlanDiscussionRequest{
 		Message:        message,
 		Today:          today,
@@ -546,13 +563,20 @@ func (r *HouseholdResponder) handlePlanDiscussion(ctx context.Context, principal
 		Members:        members,
 		CurrentDraft:   currentDraft,
 		WeekContext:    weekCtx,
-		StoredRecipes:  r.storedRecipeMeals(ctx, principal.HouseholdID),
+		StoredRecipes:  storedMeals,
 		RecentMessages: r.recentChatTurns(ctx, principal.HouseholdID, 10),
 	}
 
 	discReply, err := assistant.DiscussPlan(ctx, req)
 	if err != nil {
 		return r.formatLLMFailureReply(ctx, principal.HouseholdID, err)
+	}
+	for i := range discReply.Updates {
+		enriched := enrichMealFromStoredRecipes(discReply.Updates[i].Meal(), storedMeals)
+		discReply.Updates[i].Title = enriched.Title
+		discReply.Updates[i].Description = enriched.Description
+		discReply.Updates[i].Satisfies = enriched.Satisfies
+		discReply.Updates[i].Conflicts = enriched.Conflicts
 	}
 	if err := llm.ValidatePlanDiscussion(req, discReply); err != nil {
 		return r.formatLLMFailureReply(ctx, principal.HouseholdID, err)
@@ -691,6 +715,46 @@ func (r *HouseholdResponder) recentChatTurns(ctx context.Context, householdID st
 		reversed[i], reversed[j] = reversed[j], reversed[i]
 	}
 	return reversed
+}
+
+func enrichMealFromStoredRecipes(meal household.Meal, stored []household.Meal) household.Meal {
+	title := strings.TrimSpace(meal.Title)
+	for _, rec := range stored {
+		if strings.EqualFold(strings.TrimSpace(rec.Title), title) {
+			out := meal
+			out.Title = rec.Title
+			if strings.TrimSpace(out.Description) == "" {
+				out.Description = rec.Description
+			}
+			out.Satisfies = mergeTags(rec.Satisfies, meal.Satisfies)
+			out.Conflicts = mergeTags(rec.Conflicts, meal.Conflicts)
+			return out
+		}
+	}
+	return meal
+}
+
+func mergeTags(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, tag := range list {
+			trimmed := strings.TrimSpace(tag)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func (r *HouseholdResponder) matchDirectMeal(ctx context.Context, householdID, spec string) (household.Meal, bool) {

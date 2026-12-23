@@ -182,6 +182,8 @@ func ValidatePlanDiscussion(request PlanDiscussionRequest, reply PlanDiscussionR
 			if household.Blocked(meal, nightCtx.HardConstraints) {
 				return invalid("update %q on %s breaks a hard constraint", meal.Title, u.Night)
 			}
+		} else if len(request.WeekContext) > 0 {
+			return invalid("update night %q is not in the current week context", u.Night)
 		}
 	}
 	return nil
@@ -307,8 +309,8 @@ func formatRecentChatSection(b *strings.Builder, turns []ChatTurn) {
 		if content == "" {
 			continue
 		}
-		if len(content) > 400 {
-			content = content[:400] + "..."
+		if runes := []rune(content); len(runes) > 400 {
+			content = string(runes[:400]) + "..."
 		}
 		fmt.Fprintf(b, "- %s: %s\n", t.Role, content)
 	}

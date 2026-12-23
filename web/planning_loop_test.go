@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -223,5 +224,42 @@ func TestIntelligentBackAndForthPlanningLoop(t *testing.T) {
 	draftAfter, _ := env.households.DraftDinners(ctx, hhID)
 	if draftAfter[0].Title != "Spicy Thai Basil Tofu Wraps" {
 		t.Fatalf("draft was mutated by rejected replacement: %+v", draftAfter[0])
+	}
+
+	// Turn 6: Stored-recipe tag merge prevents bypassing hard constraints when the model omits
+	// conflicts on a stored recipe title ("Peanut Satay").
+	if _, err := recipes.Create(ctx, hhID, recipe.Recipe{
+		Title:        "Peanut Satay",
+		Portions:     2,
+		Ingredients:  []recipe.Ingredient{{Name: "Peanuts", Quantity: 100, Unit: "g"}},
+		Instructions: []string{"Grill skewers with peanut sauce."},
+		Conflicts:    []string{"peanuts"},
+		Source:       recipe.Source{Type: recipe.Manual},
+	}); err != nil {
+		t.Fatalf("create stored Peanut Satay recipe: %v", err)
+	}
+	assistant.replaceFn = func(_ context.Context, _ llm.ReplacementRequest) (llm.ReplacementProposal, error) {
+		return llm.ReplacementProposal{
+			Reply: "How about Peanut Satay?",
+			Meal:  household.Meal{Title: "Peanut Satay", Conflicts: nil},
+		}, nil
+	}
+	reply6 := sendChat("Swap Wednesday to something lighter and spicy")
+	if strings.Contains(reply6, "Peanut Satay") {
+		t.Fatalf("stored-recipe peanut conflict bypass was not blocked: %q", reply6)
+	}
+	draftAfterBypass, _ := env.households.DraftDinners(ctx, hhID)
+	if draftAfterBypass[0].Title != "Spicy Thai Basil Tofu Wraps" {
+		t.Fatalf("draft was mutated by stored-recipe conflict bypass: %+v", draftAfterBypass[0])
+	}
+
+	// Turn 7: When PlanWeek fails (e.g. upstream 503), `plan week` falls back to the deterministic
+	// planner instead of failing completely.
+	assistant.planWeekFn = func(_ context.Context, _ llm.PlanWeekRequest) (llm.PlanWeekProposal, error) {
+		return llm.PlanWeekProposal{}, errors.New("upstream 503 service unavailable")
+	}
+	reply7 := sendChat("plan week")
+	if !strings.HasPrefix(reply7, "Current draft plan:") {
+		t.Fatalf("plan week during LLM outage = %q, want deterministic fallback draft plan", reply7)
 	}
 }
