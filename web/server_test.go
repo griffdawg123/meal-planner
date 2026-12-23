@@ -1514,3 +1514,197 @@ func TestChatStreamsProgressToEventStreamClients(t *testing.T) {
 		t.Fatalf("stored %d messages, want 4: %+v", len(list.Messages), list.Messages)
 	}
 }
+
+func TestPreferencesAndStaplesAPI(t *testing.T) {
+	env := newTestEnv(t, nil)
+	_, aliceID := env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	_, bobID := env.createLinkedMember(t, "House B", "Bob", "bob@example.com")
+	aliceCookie := env.signIn(t, "alice@example.com")
+	bobCookie := env.signIn(t, "bob@example.com")
+
+	// Unauthenticated requests are rejected.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/preferences"},
+		{http.MethodPost, "/api/preferences"},
+		{http.MethodDelete, "/api/preferences/any"},
+		{http.MethodGet, "/api/staples"},
+		{http.MethodPost, "/api/staples"},
+		{http.MethodDelete, "/api/staples/any"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		env.server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s without session: status = %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Add a household-wide hard allergy.
+	addPrefReq := httptest.NewRequest(http.MethodPost, "/api/preferences", strings.NewReader(`{
+		"kind": "hard",
+		"category": "allergy",
+		"value": "peanuts"
+	}`))
+	addPrefReq.Header.Set("Content-Type", "application/json")
+	addPrefReq.AddCookie(aliceCookie)
+	addPrefRec := httptest.NewRecorder()
+	env.server.ServeHTTP(addPrefRec, addPrefReq)
+	if addPrefRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/preferences (hard): status = %d, body = %s", addPrefRec.Code, addPrefRec.Body.String())
+	}
+	var createdHard struct {
+		Preference struct {
+			ID       string `json:"id"`
+			MemberID string `json:"member_id"`
+			Kind     string `json:"kind"`
+			Category string `json:"category"`
+			Value    string `json:"value"`
+			Strength *int   `json:"strength"`
+		} `json:"preference"`
+	}
+	if err := json.NewDecoder(addPrefRec.Body).Decode(&createdHard); err != nil {
+		t.Fatalf("decode hard preference: %v", err)
+	}
+	if createdHard.Preference.ID == "" || createdHard.Preference.MemberID != "" || createdHard.Preference.Value != "peanuts" || createdHard.Preference.Strength != nil {
+		t.Fatalf("unexpected hard preference: %+v", createdHard.Preference)
+	}
+
+	// Add an individual soft preference for Alice.
+	addSoftReq := httptest.NewRequest(http.MethodPost, "/api/preferences", strings.NewReader(`{
+		"member_id": "`+aliceID+`",
+		"kind": "soft",
+		"category": "cuisine",
+		"value": "Italian",
+		"strength": 4
+	}`))
+	addSoftReq.Header.Set("Content-Type", "application/json")
+	addSoftReq.AddCookie(aliceCookie)
+	addSoftRec := httptest.NewRecorder()
+	env.server.ServeHTTP(addSoftRec, addSoftReq)
+	if addSoftRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/preferences (soft): status = %d, body = %s", addSoftRec.Code, addSoftRec.Body.String())
+	}
+	var createdSoft struct {
+		Preference struct {
+			ID         string `json:"id"`
+			MemberID   string `json:"member_id"`
+			MemberName string `json:"member_name"`
+			Strength   *int   `json:"strength"`
+		} `json:"preference"`
+	}
+	if err := json.NewDecoder(addSoftRec.Body).Decode(&createdSoft); err != nil {
+		t.Fatalf("decode soft preference: %v", err)
+	}
+	if createdSoft.Preference.MemberName != "Alice" || createdSoft.Preference.Strength == nil || *createdSoft.Preference.Strength != 4 {
+		t.Fatalf("unexpected soft preference: %+v", createdSoft.Preference)
+	}
+
+	// Invalid preference payloads return 400.
+	for _, body := range []string{
+		`{"kind":"soft","category":"cuisine","value":"Thai"}`,
+		`{"kind":"hard","category":"allergy","value":"dairy","strength":3}`,
+		`{"kind":"hard","category":"bogus","value":"dairy"}`,
+		`{"member_id":"` + bobID + `","kind":"hard","category":"allergy","value":"shellfish"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/preferences", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(aliceCookie)
+		rec := httptest.NewRecorder()
+		env.server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST /api/preferences %s: status = %d, want 400", body, rec.Code)
+		}
+	}
+
+	// Cross-household isolation: Bob sees no preferences and cannot delete Alice's.
+	bobListReq := httptest.NewRequest(http.MethodGet, "/api/preferences", nil)
+	bobListReq.AddCookie(bobCookie)
+	bobListRec := httptest.NewRecorder()
+	env.server.ServeHTTP(bobListRec, bobListReq)
+	if bobListRec.Code != http.StatusOK || !strings.Contains(bobListRec.Body.String(), `"preferences":[]`) {
+		t.Fatalf("Bob GET /api/preferences = %d %s, want empty list", bobListRec.Code, bobListRec.Body.String())
+	}
+
+	bobDelReq := httptest.NewRequest(http.MethodDelete, "/api/preferences/"+createdHard.Preference.ID, nil)
+	bobDelReq.AddCookie(bobCookie)
+	bobDelRec := httptest.NewRecorder()
+	env.server.ServeHTTP(bobDelRec, bobDelReq)
+	if bobDelRec.Code != http.StatusNotFound {
+		t.Fatalf("Bob DELETE Alice's preference: status = %d, want 404", bobDelRec.Code)
+	}
+
+	// Alice lists both preferences, then deletes one.
+	aliceListReq := httptest.NewRequest(http.MethodGet, "/api/preferences", nil)
+	aliceListReq.AddCookie(aliceCookie)
+	aliceListRec := httptest.NewRecorder()
+	env.server.ServeHTTP(aliceListRec, aliceListReq)
+	if aliceListRec.Code != http.StatusOK || !strings.Contains(aliceListRec.Body.String(), `"peanuts"`) || !strings.Contains(aliceListRec.Body.String(), `"Italian"`) {
+		t.Fatalf("Alice GET /api/preferences = %d %s", aliceListRec.Code, aliceListRec.Body.String())
+	}
+
+	aliceDelReq := httptest.NewRequest(http.MethodDelete, "/api/preferences/"+createdHard.Preference.ID, nil)
+	aliceDelReq.AddCookie(aliceCookie)
+	aliceDelRec := httptest.NewRecorder()
+	env.server.ServeHTTP(aliceDelRec, aliceDelReq)
+	if aliceDelRec.Code != http.StatusOK {
+		t.Fatalf("Alice DELETE preference: status = %d, body = %s", aliceDelRec.Code, aliceDelRec.Body.String())
+	}
+
+	// Staples CRUD and isolation.
+	addStapleReq := httptest.NewRequest(http.MethodPost, "/api/staples", strings.NewReader(`{"name":"olive oil"}`))
+	addStapleReq.Header.Set("Content-Type", "application/json")
+	addStapleReq.AddCookie(aliceCookie)
+	addStapleRec := httptest.NewRecorder()
+	env.server.ServeHTTP(addStapleRec, addStapleReq)
+	if addStapleRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/staples: status = %d, body = %s", addStapleRec.Code, addStapleRec.Body.String())
+	}
+	var createdStaple struct {
+		Staple struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"staple"`
+	}
+	if err := json.NewDecoder(addStapleRec.Body).Decode(&createdStaple); err != nil {
+		t.Fatalf("decode staple: %v", err)
+	}
+	if createdStaple.Staple.ID == "" || createdStaple.Staple.Name != "olive oil" {
+		t.Fatalf("unexpected staple: %+v", createdStaple.Staple)
+	}
+
+	// Blank staple rejected.
+	blankStapleReq := httptest.NewRequest(http.MethodPost, "/api/staples", strings.NewReader(`{"name":"   "}`))
+	blankStapleReq.Header.Set("Content-Type", "application/json")
+	blankStapleReq.AddCookie(aliceCookie)
+	blankStapleRec := httptest.NewRecorder()
+	env.server.ServeHTTP(blankStapleRec, blankStapleReq)
+	if blankStapleRec.Code != http.StatusBadRequest {
+		t.Errorf("POST /api/staples blank: status = %d, want 400", blankStapleRec.Code)
+	}
+
+	// Bob cannot delete Alice's staple.
+	bobDelStapleReq := httptest.NewRequest(http.MethodDelete, "/api/staples/"+createdStaple.Staple.ID, nil)
+	bobDelStapleReq.AddCookie(bobCookie)
+	bobDelStapleRec := httptest.NewRecorder()
+	env.server.ServeHTTP(bobDelStapleRec, bobDelStapleReq)
+	if bobDelStapleRec.Code != http.StatusNotFound {
+		t.Fatalf("Bob DELETE Alice's staple: status = %d, want 404", bobDelStapleRec.Code)
+	}
+
+	// Alice lists and deletes her staple.
+	aliceStaplesReq := httptest.NewRequest(http.MethodGet, "/api/staples", nil)
+	aliceStaplesReq.AddCookie(aliceCookie)
+	aliceStaplesRec := httptest.NewRecorder()
+	env.server.ServeHTTP(aliceStaplesRec, aliceStaplesReq)
+	if aliceStaplesRec.Code != http.StatusOK || !strings.Contains(aliceStaplesRec.Body.String(), `"olive oil"`) {
+		t.Fatalf("Alice GET /api/staples = %d %s", aliceStaplesRec.Code, aliceStaplesRec.Body.String())
+	}
+
+	aliceDelStapleReq := httptest.NewRequest(http.MethodDelete, "/api/staples/"+createdStaple.Staple.ID, nil)
+	aliceDelStapleReq.AddCookie(aliceCookie)
+	aliceDelStapleRec := httptest.NewRecorder()
+	env.server.ServeHTTP(aliceDelStapleRec, aliceDelStapleReq)
+	if aliceDelStapleRec.Code != http.StatusOK {
+		t.Fatalf("Alice DELETE staple: status = %d, body = %s", aliceDelStapleRec.Code, aliceDelStapleRec.Body.String())
+	}
+}

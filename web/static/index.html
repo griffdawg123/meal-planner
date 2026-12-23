@@ -101,11 +101,90 @@
           </div>
         </div>
         <div class="header-actions">
+          <button id="preferences-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="preferences-panel">Preferences</button>
           <button id="provider-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="provider-panel">Model</button>
           <button id="members-btn" type="button" class="btn-secondary" aria-expanded="false" aria-controls="members-panel">Members</button>
           <button id="logout-btn" type="button" class="btn-secondary">Sign out</button>
         </div>
       </header>
+
+      <section id="preferences-panel" class="preferences-panel hidden" aria-label="Preferences and staples">
+        <div class="preferences-section">
+          <h2>Dietary &amp; meal preferences</h2>
+          <ul id="preferences-list" class="preferences-list"></ul>
+          <form id="preference-form" class="preference-form" novalidate>
+            <div class="preference-grid">
+              <div class="provider-field">
+                <label for="pref-member">Applies to</label>
+                <select id="pref-member" name="member_id">
+                  <option value="">Whole household</option>
+                </select>
+              </div>
+              <div class="provider-field">
+                <label for="pref-kind">Rule type</label>
+                <select id="pref-kind" name="kind">
+                  <option value="hard">Hard constraint (strict)</option>
+                  <option value="soft">Soft preference (weighted)</option>
+                </select>
+              </div>
+              <div class="provider-field">
+                <label for="pref-category">Category</label>
+                <select id="pref-category" name="category">
+                  <option value="allergy">Allergy</option>
+                  <option value="dietary_restriction">Dietary restriction</option>
+                  <option value="dislike">Dislike</option>
+                  <option value="cuisine">Cuisine</option>
+                  <option value="budget">Budget</option>
+                  <option value="cooking_time">Cooking time</option>
+                </select>
+              </div>
+              <div id="pref-strength-field" class="provider-field hidden">
+                <label for="pref-strength">Strength (1–5)</label>
+                <select id="pref-strength" name="strength">
+                  <option value="1">1 — Mild</option>
+                  <option value="2">2</option>
+                  <option value="3" selected>3 — Medium</option>
+                  <option value="4">4</option>
+                  <option value="5">5 — Strong</option>
+                </select>
+              </div>
+              <div class="provider-field provider-field-wide">
+                <label for="pref-value">Preference</label>
+                <div class="invite-fields">
+                  <input
+                    id="pref-value"
+                    name="value"
+                    type="text"
+                    placeholder="e.g. peanuts, vegetarian, Italian, under 30 minutes"
+                    required
+                  >
+                  <button id="pref-submit" type="submit" class="btn-primary">Add</button>
+                </div>
+              </div>
+            </div>
+            <p id="pref-feedback" class="feedback" role="status" aria-live="polite"></p>
+          </form>
+        </div>
+
+        <div class="preferences-section">
+          <h3>Household staples (excluded from shopping lists)</h3>
+          <ul id="staples-list" class="members-list"></ul>
+          <form id="staple-form" class="invite-form" novalidate>
+            <div class="invite-fields">
+              <label for="staple-name" class="sr-only">Staple ingredient</label>
+              <input
+                id="staple-name"
+                name="name"
+                type="text"
+                placeholder="e.g. olive oil, salt, black pepper"
+                required
+              >
+              <button id="staple-submit" type="submit" class="btn-primary">Add staple</button>
+            </div>
+            <p id="staple-feedback" class="feedback" role="status" aria-live="polite"></p>
+          </form>
+        </div>
+      </section>
 
       <section id="provider-panel" class="provider-panel hidden" aria-label="Model provider">
         <div class="provider-header">

@@ -299,6 +299,11 @@ func (s *Service) AddPreference(ctx context.Context, householdID, memberID strin
 	if value == "" {
 		return Preference{}, fmt.Errorf("%w: value is required", ErrInvalidInput)
 	}
+	switch category {
+	case Allergy, DietaryRestriction, Dislike, Cuisine, Budget, CookingTime:
+	default:
+		return Preference{}, fmt.Errorf("%w: unrecognized preference category %q", ErrInvalidInput, category)
+	}
 	switch kind {
 	case Hard:
 		if strength.Valid {
@@ -448,6 +453,69 @@ func (s *Service) RemovePreference(ctx context.Context, householdID, memberID, p
 	}
 	// Removing an absent preference is an error so callers can distinguish a successful removal from a
 	// stale or incorrect preference ID; this also makes repeated removal attempts observable.
+	if rowsAffected == 0 {
+		return fmt.Errorf("%w: %q", ErrPreferenceNotFound, preferenceID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: commit preference removal: %v", ErrInternal, err)
+	}
+	return nil
+}
+
+// ListAllPreferences returns every preference recorded for householdID, including both
+// household-wide preferences and every member's individual preferences, ordered by creation time.
+func (s *Service) ListAllPreferences(ctx context.Context, householdID string) ([]Preference, error) {
+	preferences := []Preference{}
+	rows, err := s.database.QueryContext(ctx, `
+		SELECT id, household_id, member_id, strength, value, category, kind
+		FROM preference
+		WHERE household_id = ?
+		ORDER BY created_at, id
+	`, householdID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: list all preferences: %v", ErrInternal, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var preference Preference
+		var memberID sql.NullString
+		if err := rows.Scan(&preference.ID, &preference.HouseholdID, &memberID, &preference.Strength, &preference.Value, &preference.Category, &preference.Kind); err != nil {
+			return nil, fmt.Errorf("%w: read preference: %v", ErrInternal, err)
+		}
+		preference.MemberID = memberID.String
+		preferences = append(preferences, preference)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: list all preferences: %v", ErrInternal, err)
+	}
+	return preferences, nil
+}
+
+// RemoveHouseholdPreference deletes any preference belonging to householdID (whether household-wide
+// or individual), returning ErrPreferenceNotFound if no matching preference exists in that household.
+func (s *Service) RemoveHouseholdPreference(ctx context.Context, householdID, preferenceID string) error {
+	tx, err := s.database.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%w: begin preference removal: %v", ErrInternal, err)
+	}
+	defer tx.Rollback()
+
+	if err := requireHousehold(ctx, tx, householdID); err != nil {
+		return err
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		DELETE FROM preference WHERE household_id = ? AND id = ?
+	`, householdID, preferenceID)
+	if err != nil {
+		return fmt.Errorf("%w: delete preference: %v", ErrInternal, err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("%w: inspect preference removal: %v", ErrInternal, err)
+	}
 	if rowsAffected == 0 {
 		return fmt.Errorf("%w: %q", ErrPreferenceNotFound, preferenceID)
 	}
