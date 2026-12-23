@@ -228,6 +228,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/chat", s.handleChat)
 	s.mux.HandleFunc("GET /api/members", s.handleListMembers)
 	s.mux.HandleFunc("POST /api/members", s.handleAddMember)
+	s.mux.HandleFunc("GET /api/preferences", s.handleListPreferences)
+	s.mux.HandleFunc("POST /api/preferences", s.handleAddPreference)
+	s.mux.HandleFunc("DELETE /api/preferences/{id}", s.handleDeletePreference)
+	s.mux.HandleFunc("GET /api/staples", s.handleListStaples)
+	s.mux.HandleFunc("POST /api/staples", s.handleAddStaple)
+	s.mux.HandleFunc("DELETE /api/staples/{id}", s.handleDeleteStaple)
 	s.mux.HandleFunc("GET /api/provider", s.handleGetProvider)
 	s.mux.HandleFunc("PUT /api/provider", s.handlePutProvider)
 	s.mux.HandleFunc("DELETE /api/provider", s.handleDeleteProvider)
@@ -949,6 +955,264 @@ func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, providerStatusResponse(cfg, source))
+}
+
+type preferenceResponse struct {
+	ID          string `json:"id"`
+	HouseholdID string `json:"household_id"`
+	MemberID    string `json:"member_id,omitempty"`
+	MemberName  string `json:"member_name,omitempty"`
+	Kind        string `json:"kind"`
+	Category    string `json:"category"`
+	Value       string `json:"value"`
+	Strength    *int   `json:"strength,omitempty"`
+}
+
+type stapleResponse struct {
+	ID          string `json:"id"`
+	HouseholdID string `json:"household_id"`
+	Name        string `json:"name"`
+}
+
+func toPreferenceResponse(p household.Preference, memberNames map[string]string) preferenceResponse {
+	resp := preferenceResponse{
+		ID:          p.ID,
+		HouseholdID: p.HouseholdID,
+		MemberID:    p.MemberID,
+		Kind:        string(p.Kind),
+		Category:    string(p.Category),
+		Value:       p.Value,
+	}
+	if p.MemberID != "" {
+		resp.MemberName = memberNames[p.MemberID]
+	}
+	if p.Strength.Valid {
+		v := int(p.Strength.Int16)
+		resp.Strength = &v
+	}
+	return resp
+}
+
+func (s *Server) handleListPreferences(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "preferences are unavailable")
+		return
+	}
+
+	prefs, err := s.households.ListAllPreferences(r.Context(), principal.HouseholdID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list preferences")
+		return
+	}
+	members, err := s.households.ListMembers(r.Context(), principal.HouseholdID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list household members")
+		return
+	}
+	memberNames := make(map[string]string, len(members))
+	for _, m := range members {
+		memberNames[m.ID] = m.Name
+	}
+
+	result := make([]preferenceResponse, 0, len(prefs))
+	for _, p := range prefs {
+		result = append(result, toPreferenceResponse(p, memberNames))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"preferences": result,
+	})
+}
+
+func (s *Server) handleAddPreference(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "preferences are unavailable")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		MemberID string `json:"member_id"`
+		Kind     string `json:"kind"`
+		Category string `json:"category"`
+		Value    string `json:"value"`
+		Strength *int   `json:"strength"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	kind := household.PreferenceKind(strings.ToLower(strings.TrimSpace(req.Kind)))
+	category := household.PreferenceCategory(strings.ToLower(strings.TrimSpace(req.Category)))
+	value := strings.TrimSpace(req.Value)
+	memberID := strings.TrimSpace(req.MemberID)
+
+	var strength sql.NullInt16
+	if kind == household.Soft {
+		if req.Strength == nil {
+			writeJSONError(w, http.StatusBadRequest, "soft preferences require a strength between 1 and 5")
+			return
+		}
+		if *req.Strength < 1 || *req.Strength > 5 {
+			writeJSONError(w, http.StatusBadRequest, "strength must be between 1 and 5")
+			return
+		}
+		strength = sql.NullInt16{Int16: int16(*req.Strength), Valid: true}
+	} else if req.Strength != nil {
+		writeJSONError(w, http.StatusBadRequest, "hard constraints cannot have a strength")
+		return
+	}
+
+	pref, err := s.households.AddPreference(r.Context(), principal.HouseholdID, memberID, strength, value, category, kind)
+	if err != nil {
+		switch {
+		case errors.Is(err, household.ErrInvalidInput):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, household.ErrMemberNotFound):
+			writeJSONError(w, http.StatusBadRequest, "member does not belong to this household")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "could not save preference")
+		}
+		return
+	}
+
+	memberNames := map[string]string{}
+	if pref.MemberID != "" {
+		if members, err := s.households.ListMembers(r.Context(), principal.HouseholdID); err == nil {
+			for _, m := range members {
+				memberNames[m.ID] = m.Name
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"preference": toPreferenceResponse(pref, memberNames),
+	})
+}
+
+func (s *Server) handleDeletePreference(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "preferences are unavailable")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "preference ID is required")
+		return
+	}
+	if err := s.households.RemoveHouseholdPreference(r.Context(), principal.HouseholdID, id); err != nil {
+		if errors.Is(err, household.ErrPreferenceNotFound) {
+			writeJSONError(w, http.StatusNotFound, "preference not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not remove preference")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleListStaples(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "staples are unavailable")
+		return
+	}
+
+	staples, err := s.households.ListStaples(r.Context(), principal.HouseholdID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not list staples")
+		return
+	}
+	result := make([]stapleResponse, 0, len(staples))
+	for _, st := range staples {
+		result = append(result, stapleResponse{
+			ID:          st.ID,
+			HouseholdID: st.HouseholdID,
+			Name:        st.Name,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"staples": result,
+	})
+}
+
+func (s *Server) handleAddStaple(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "staples are unavailable")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	staple, err := s.households.AddStaple(r.Context(), principal.HouseholdID, req.Name)
+	if err != nil {
+		if errors.Is(err, household.ErrInvalidInput) {
+			writeJSONError(w, http.StatusBadRequest, "staple name is required")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not save staple")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"staple": stapleResponse{
+			ID:          staple.ID,
+			HouseholdID: staple.HouseholdID,
+			Name:        staple.Name,
+		},
+	})
+}
+
+func (s *Server) handleDeleteStaple(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if s.households == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "staples are unavailable")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "staple ID is required")
+		return
+	}
+	if err := s.households.RemoveStaple(r.Context(), principal.HouseholdID, id); err != nil {
+		if errors.Is(err, household.ErrStapleNotFound) {
+			writeJSONError(w, http.StatusNotFound, "staple not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "could not remove staple")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {

@@ -31,6 +31,23 @@
   const inviteEmailInput = document.getElementById("invite-email");
   const inviteSubmit = document.getElementById("invite-submit");
   const inviteFeedback = document.getElementById("invite-feedback");
+  const preferencesBtn = document.getElementById("preferences-btn");
+  const preferencesPanel = document.getElementById("preferences-panel");
+  const preferencesList = document.getElementById("preferences-list");
+  const preferenceForm = document.getElementById("preference-form");
+  const prefMemberSelect = document.getElementById("pref-member");
+  const prefKindSelect = document.getElementById("pref-kind");
+  const prefCategorySelect = document.getElementById("pref-category");
+  const prefStrengthField = document.getElementById("pref-strength-field");
+  const prefStrengthSelect = document.getElementById("pref-strength");
+  const prefValueInput = document.getElementById("pref-value");
+  const prefSubmit = document.getElementById("pref-submit");
+  const prefFeedback = document.getElementById("pref-feedback");
+  const staplesList = document.getElementById("staples-list");
+  const stapleForm = document.getElementById("staple-form");
+  const stapleNameInput = document.getElementById("staple-name");
+  const stapleSubmit = document.getElementById("staple-submit");
+  const stapleFeedback = document.getElementById("staple-feedback");
   const providerBtn = document.getElementById("provider-btn");
   const providerPanel = document.getElementById("provider-panel");
   const providerStatus = document.getElementById("provider-status");
@@ -163,11 +180,24 @@
     providerFeedback.className = "feedback";
   }
 
+  function closePreferencesPanel() {
+    if (!preferencesPanel) {
+      return;
+    }
+    preferencesPanel.classList.add("hidden");
+    preferencesBtn.setAttribute("aria-expanded", "false");
+    prefFeedback.textContent = "";
+    prefFeedback.className = "feedback";
+    stapleFeedback.textContent = "";
+    stapleFeedback.className = "feedback";
+  }
+
   function showSignIn() {
     chatView.classList.add("hidden");
     signinView.classList.remove("hidden");
     closeMembersPanel();
     closeProviderPanel();
+    closePreferencesPanel();
     clearChatError();
     clearMessages();
   }
@@ -480,6 +510,7 @@
     const opening = membersPanel.classList.contains("hidden");
     if (opening) {
       closeProviderPanel();
+      closePreferencesPanel();
     }
     membersPanel.classList.toggle("hidden", !opening);
     membersBtn.setAttribute("aria-expanded", String(opening));
@@ -487,6 +518,323 @@
       loadMembers();
     }
   });
+
+  const preferenceCategoryLabels = {
+    allergy: "Allergy",
+    dietary_restriction: "Dietary restriction",
+    dislike: "Dislike",
+    cuisine: "Cuisine",
+    budget: "Budget",
+    cooking_time: "Cooking time",
+  };
+
+  function syncPreferenceStrengthField() {
+    const isSoft = prefKindSelect.value === "soft";
+    prefStrengthField.classList.toggle("hidden", !isSoft);
+    prefStrengthSelect.disabled = !isSoft;
+  }
+
+  function populatePreferenceMembers(members) {
+    const previous = prefMemberSelect.value;
+    prefMemberSelect.innerHTML = "";
+    const hhOpt = document.createElement("option");
+    hhOpt.value = "";
+    hhOpt.textContent = "Whole household";
+    prefMemberSelect.appendChild(hhOpt);
+    (members || []).forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.name;
+      prefMemberSelect.appendChild(opt);
+    });
+    if ([...prefMemberSelect.options].some((o) => o.value === previous)) {
+      prefMemberSelect.value = previous;
+    }
+  }
+
+  function renderPreferences(preferences) {
+    preferencesList.innerHTML = "";
+    if (!Array.isArray(preferences) || preferences.length === 0) {
+      const li = document.createElement("li");
+      li.className = "member-item muted";
+      li.textContent = "No preferences set yet.";
+      preferencesList.appendChild(li);
+      return;
+    }
+    preferences.forEach((p) => {
+      const li = document.createElement("li");
+      li.className = "pref-item";
+
+      const badge = document.createElement("span");
+      badge.className = "pref-badge " + (p.kind === "hard" ? "pref-badge-hard" : "pref-badge-soft");
+      badge.textContent = p.kind === "hard" ? "Hard" : "Soft " + (p.strength || "") + "/5";
+
+      const text = document.createElement("span");
+      text.className = "pref-text";
+      const scope = p.member_name || (p.member_id ? "Member" : "Household");
+      const categoryLabel = preferenceCategoryLabels[p.category] || p.category;
+      text.textContent = scope + " · " + categoryLabel + ": " + p.value;
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "chip-remove";
+      removeBtn.setAttribute("aria-label", "Remove preference " + p.value);
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", async () => {
+        removeBtn.disabled = true;
+        prefFeedback.textContent = "";
+        prefFeedback.className = "feedback";
+        try {
+          const res = await fetch("/api/preferences/" + encodeURIComponent(p.id), {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          if (res.status === 401) {
+            showSignIn();
+            return;
+          }
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            prefFeedback.textContent = data.error || "Could not remove preference.";
+            prefFeedback.className = "feedback error";
+            removeBtn.disabled = false;
+            return;
+          }
+          await loadPreferences();
+        } catch {
+          prefFeedback.textContent = "Network error. Please try again.";
+          prefFeedback.className = "feedback error";
+          removeBtn.disabled = false;
+        }
+      });
+
+      li.appendChild(badge);
+      li.appendChild(text);
+      li.appendChild(removeBtn);
+      preferencesList.appendChild(li);
+    });
+  }
+
+  function renderStaples(staples) {
+    staplesList.innerHTML = "";
+    if (!Array.isArray(staples) || staples.length === 0) {
+      const li = document.createElement("li");
+      li.className = "member-item muted";
+      li.textContent = "No staples configured yet.";
+      staplesList.appendChild(li);
+      return;
+    }
+    staples.forEach((s) => {
+      const li = document.createElement("li");
+      li.className = "member-item chip-item";
+
+      const label = document.createElement("span");
+      label.textContent = s.name;
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "chip-remove";
+      removeBtn.setAttribute("aria-label", "Remove staple " + s.name);
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", async () => {
+        removeBtn.disabled = true;
+        stapleFeedback.textContent = "";
+        stapleFeedback.className = "feedback";
+        try {
+          const res = await fetch("/api/staples/" + encodeURIComponent(s.id), {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          if (res.status === 401) {
+            showSignIn();
+            return;
+          }
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            stapleFeedback.textContent = data.error || "Could not remove staple.";
+            stapleFeedback.className = "feedback error";
+            removeBtn.disabled = false;
+            return;
+          }
+          await loadStaples();
+        } catch {
+          stapleFeedback.textContent = "Network error. Please try again.";
+          stapleFeedback.className = "feedback error";
+          removeBtn.disabled = false;
+        }
+      });
+
+      li.appendChild(label);
+      li.appendChild(removeBtn);
+      staplesList.appendChild(li);
+    });
+  }
+
+  async function loadPreferences() {
+    try {
+      const res = await fetch("/api/preferences", { credentials: "same-origin" });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      if (!res.ok) {
+        return;
+      }
+      const data = await res.json();
+      renderPreferences(data.preferences || []);
+    } catch {
+      // Ignore transient network errors when refreshing preferences.
+    }
+  }
+
+  async function loadStaples() {
+    try {
+      const res = await fetch("/api/staples", { credentials: "same-origin" });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      if (!res.ok) {
+        return;
+      }
+      const data = await res.json();
+      renderStaples(data.staples || []);
+    } catch {
+      // Ignore transient network errors when refreshing staples.
+    }
+  }
+
+  async function loadPreferencePanelMembers() {
+    try {
+      const res = await fetch("/api/members", { credentials: "same-origin" });
+      if (res.status === 401) {
+        showSignIn();
+        return;
+      }
+      if (!res.ok) {
+        return;
+      }
+      const data = await res.json();
+      populatePreferenceMembers(data.members || []);
+    } catch {
+      // Ignore transient network errors.
+    }
+  }
+
+  if (preferencesBtn) {
+    preferencesBtn.addEventListener("click", () => {
+      const opening = preferencesPanel.classList.contains("hidden");
+      if (opening) {
+        closeMembersPanel();
+        closeProviderPanel();
+      }
+      preferencesPanel.classList.toggle("hidden", !opening);
+      preferencesBtn.setAttribute("aria-expanded", String(opening));
+      if (opening) {
+        syncPreferenceStrengthField();
+        loadPreferencePanelMembers();
+        loadPreferences();
+        loadStaples();
+      }
+    });
+
+    prefKindSelect.addEventListener("change", syncPreferenceStrengthField);
+
+    preferenceForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      prefFeedback.textContent = "";
+      prefFeedback.className = "feedback";
+
+      const value = prefValueInput.value.trim();
+      if (!value) {
+        prefFeedback.textContent = "Please enter a preference value.";
+        prefFeedback.classList.add("error");
+        return;
+      }
+
+      const kind = prefKindSelect.value;
+      const payload = {
+        member_id: prefMemberSelect.value,
+        kind,
+        category: prefCategorySelect.value,
+        value,
+      };
+      if (kind === "soft") {
+        payload.strength = Number.parseInt(prefStrengthSelect.value, 10) || 3;
+      }
+
+      prefSubmit.disabled = true;
+      try {
+        const res = await fetch("/api/preferences", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 401) {
+          showSignIn();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          prefFeedback.textContent = data.error || "Could not save preference.";
+          prefFeedback.classList.add("error");
+        } else {
+          prefValueInput.value = "";
+          prefFeedback.textContent = "Preference saved.";
+          prefFeedback.classList.add("success");
+          await loadPreferences();
+        }
+      } catch {
+        prefFeedback.textContent = "Network error. Please try again.";
+        prefFeedback.classList.add("error");
+      } finally {
+        prefSubmit.disabled = false;
+      }
+    });
+
+    stapleForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      stapleFeedback.textContent = "";
+      stapleFeedback.className = "feedback";
+
+      const name = stapleNameInput.value.trim();
+      if (!name) {
+        stapleFeedback.textContent = "Please enter a staple ingredient name.";
+        stapleFeedback.classList.add("error");
+        return;
+      }
+
+      stapleSubmit.disabled = true;
+      try {
+        const res = await fetch("/api/staples", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        if (res.status === 401) {
+          showSignIn();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          stapleFeedback.textContent = data.error || "Could not save staple.";
+          stapleFeedback.classList.add("error");
+        } else {
+          stapleNameInput.value = "";
+          stapleFeedback.textContent = "Staple added.";
+          stapleFeedback.classList.add("success");
+          await loadStaples();
+        }
+      } catch {
+        stapleFeedback.textContent = "Network error. Please try again.";
+        stapleFeedback.classList.add("error");
+      } finally {
+        stapleSubmit.disabled = false;
+      }
+    });
+  }
 
   let currentProviderSource = "none";
 
@@ -563,6 +911,7 @@
     const opening = providerPanel.classList.contains("hidden");
     if (opening) {
       closeMembersPanel();
+      closePreferencesPanel();
     }
     providerPanel.classList.toggle("hidden", !opening);
     providerBtn.setAttribute("aria-expanded", String(opening));

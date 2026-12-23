@@ -269,7 +269,8 @@ body {
   gap: 0.5rem;
 }
 
-.members-panel {
+.members-panel,
+.preferences-panel {
   padding: 1rem 1.25rem;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
@@ -278,14 +279,98 @@ body {
   gap: 0.9rem;
 }
 
+.preferences-panel {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
 .members-panel h2,
-.members-panel h3 {
+.members-panel h3,
+.preferences-panel h2,
+.preferences-panel h3 {
   margin: 0 0 0.45rem;
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.03em;
+}
+
+.preferences-list {
+  list-style: none;
+  margin: 0 0 0.75rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.pref-item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.4rem 0.65rem;
+  font-size: 0.875rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.pref-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.pref-badge {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.pref-badge-hard {
+  background: rgba(207, 34, 46, 0.12);
+  color: #cf222e;
+}
+
+.pref-badge-soft {
+  background: rgba(31, 111, 235, 0.12);
+  color: var(--accent);
+}
+
+.chip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.chip-remove {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0 0.15rem;
+  border-radius: 4px;
+}
+
+.chip-remove:hover {
+  color: var(--text);
+  background: var(--bg);
+}
+
+.preference-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.preference-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 0.65rem;
 }
 
 .members-list {
@@ -507,6 +592,7 @@ body {
   .chat-composer,
   .message-list,
   .members-panel,
+  .preferences-panel,
   .provider-panel {
     padding-left: 1rem;
     padding-right: 1rem;
@@ -516,7 +602,8 @@ body {
     flex-direction: column;
   }
 
-  .provider-grid {
+  .provider-grid,
+  .preference-grid {
     grid-template-columns: 1fr;
   }
 }
