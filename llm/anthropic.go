@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/griffdawg123/meal-planner/household"
 )
 
 const (
@@ -22,7 +24,10 @@ type AnthropicProvider struct {
 	httpClient  *http.Client
 }
 
-var _ Provider = (*AnthropicProvider)(nil)
+var (
+	_ Provider          = (*AnthropicProvider)(nil)
+	_ PlanningAssistant = (*AnthropicProvider)(nil)
+)
 
 // NewAnthropicProvider creates a Provider backed by an Anthropic Messages API endpoint described
 // by config (typically BaseURL "https://api.anthropic.com/v1"). If httpClient is nil, a client with
@@ -93,6 +98,69 @@ func (p *AnthropicProvider) ClassifyIntent(ctx context.Context, request IntentRe
 		MemberID: payload.MemberID,
 		Nights:   payload.Nights,
 		Request:  payload.Request,
+	}, nil
+}
+
+// PlanWeek asks the configured Claude model to propose a tailored weekly dinner draft for request.
+// Callers must check the returned proposal with ValidatePlanWeek before applying it.
+func (p *AnthropicProvider) PlanWeek(ctx context.Context, request PlanWeekRequest) (PlanWeekProposal, error) {
+	content, err := p.createMessage(ctx, planWeekSystemPrompt, formatPlanWeekUserPrompt(request))
+	if err != nil {
+		return PlanWeekProposal{}, fmt.Errorf("plan week: %w", err)
+	}
+
+	var payload planWeekJSON
+	if err := decodeModelJSON(content, &payload); err != nil {
+		return PlanWeekProposal{}, fmt.Errorf("plan week: %w", err)
+	}
+
+	return PlanWeekProposal{
+		Reply:   strings.TrimSpace(payload.Reply),
+		Dinners: decodePlannedDinners(payload.Dinners),
+	}, nil
+}
+
+// SuggestReplacement asks the configured Claude model to propose one concrete replacement dinner
+// for request. Callers must check the returned proposal with ValidateReplacement before applying it.
+func (p *AnthropicProvider) SuggestReplacement(ctx context.Context, request ReplacementRequest) (ReplacementProposal, error) {
+	content, err := p.createMessage(ctx, replacementSystemPrompt, formatReplacementUserPrompt(request))
+	if err != nil {
+		return ReplacementProposal{}, fmt.Errorf("suggest replacement: %w", err)
+	}
+
+	var payload replacementJSON
+	if err := decodeModelJSON(content, &payload); err != nil {
+		return ReplacementProposal{}, fmt.Errorf("suggest replacement: %w", err)
+	}
+
+	return ReplacementProposal{
+		Reply: strings.TrimSpace(payload.Reply),
+		Meal: household.Meal{
+			Title:       strings.TrimSpace(payload.Title),
+			Description: strings.TrimSpace(payload.Description),
+			Satisfies:   payload.Satisfies,
+			Conflicts:   payload.Conflicts,
+		},
+	}, nil
+}
+
+// DiscussPlan asks the configured Claude model to answer a conversational planning message and
+// optionally propose targeted updates to drafted nights. Callers must check the returned reply
+// with ValidatePlanDiscussion before applying any updates.
+func (p *AnthropicProvider) DiscussPlan(ctx context.Context, request PlanDiscussionRequest) (PlanDiscussionReply, error) {
+	content, err := p.createMessage(ctx, discussionSystemPrompt, formatDiscussionUserPrompt(request))
+	if err != nil {
+		return PlanDiscussionReply{}, fmt.Errorf("discuss plan: %w", err)
+	}
+
+	var payload discussionJSON
+	if err := decodeModelJSON(content, &payload); err != nil {
+		return PlanDiscussionReply{}, fmt.Errorf("discuss plan: %w", err)
+	}
+
+	return PlanDiscussionReply{
+		Reply:   strings.TrimSpace(payload.Reply),
+		Updates: decodePlannedDinners(payload.Updates),
 	}, nil
 }
 

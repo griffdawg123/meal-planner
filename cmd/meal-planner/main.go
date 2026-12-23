@@ -171,6 +171,9 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.S
 		Responder:       responder,
 	})
 	events.Subscribe(func(ctx context.Context, event household.DraftPlanCreated) error {
+		if web.IsInteractiveChat(ctx) {
+			return nil
+		}
 		return server.PostAssistantMessage(ctx, event.HouseholdID, web.FormatDraftPlan(event.Dinners))
 	})
 	return server, nil

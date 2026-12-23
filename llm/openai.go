@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/griffdawg123/meal-planner/household"
 )
 
 const (
@@ -42,7 +44,10 @@ type OpenAICompatibleProvider struct {
 	httpClient  *http.Client
 }
 
-var _ Provider = (*OpenAICompatibleProvider)(nil)
+var (
+	_ Provider          = (*OpenAICompatibleProvider)(nil)
+	_ PlanningAssistant = (*OpenAICompatibleProvider)(nil)
+)
 
 // NewOpenAICompatibleProvider creates a Provider backed by an OpenAI-compatible Chat Completions
 // endpoint described by config. If httpClient is nil, a default client is used. Each call streams
@@ -115,6 +120,69 @@ func (p *OpenAICompatibleProvider) ClassifyIntent(ctx context.Context, request I
 		MemberID: payload.MemberID,
 		Nights:   payload.Nights,
 		Request:  payload.Request,
+	}, nil
+}
+
+// PlanWeek asks the configured model to propose a tailored weekly dinner draft for request.
+// Callers must check the returned proposal with ValidatePlanWeek before applying it.
+func (p *OpenAICompatibleProvider) PlanWeek(ctx context.Context, request PlanWeekRequest) (PlanWeekProposal, error) {
+	content, err := p.chatCompletion(ctx, planWeekSystemPrompt, formatPlanWeekUserPrompt(request), 0)
+	if err != nil {
+		return PlanWeekProposal{}, fmt.Errorf("plan week: %w", err)
+	}
+
+	var payload planWeekJSON
+	if err := decodeModelJSON(content, &payload); err != nil {
+		return PlanWeekProposal{}, fmt.Errorf("plan week: %w", err)
+	}
+
+	return PlanWeekProposal{
+		Reply:   strings.TrimSpace(payload.Reply),
+		Dinners: decodePlannedDinners(payload.Dinners),
+	}, nil
+}
+
+// SuggestReplacement asks the configured model to propose one concrete replacement dinner for
+// request. Callers must check the returned proposal with ValidateReplacement before applying it.
+func (p *OpenAICompatibleProvider) SuggestReplacement(ctx context.Context, request ReplacementRequest) (ReplacementProposal, error) {
+	content, err := p.chatCompletion(ctx, replacementSystemPrompt, formatReplacementUserPrompt(request), 0)
+	if err != nil {
+		return ReplacementProposal{}, fmt.Errorf("suggest replacement: %w", err)
+	}
+
+	var payload replacementJSON
+	if err := decodeModelJSON(content, &payload); err != nil {
+		return ReplacementProposal{}, fmt.Errorf("suggest replacement: %w", err)
+	}
+
+	return ReplacementProposal{
+		Reply: strings.TrimSpace(payload.Reply),
+		Meal: household.Meal{
+			Title:       strings.TrimSpace(payload.Title),
+			Description: strings.TrimSpace(payload.Description),
+			Satisfies:   payload.Satisfies,
+			Conflicts:   payload.Conflicts,
+		},
+	}, nil
+}
+
+// DiscussPlan asks the configured model to answer a conversational planning message and optionally
+// propose targeted updates to drafted nights. Callers must check the returned reply with
+// ValidatePlanDiscussion before applying any updates.
+func (p *OpenAICompatibleProvider) DiscussPlan(ctx context.Context, request PlanDiscussionRequest) (PlanDiscussionReply, error) {
+	content, err := p.chatCompletion(ctx, discussionSystemPrompt, formatDiscussionUserPrompt(request), 0)
+	if err != nil {
+		return PlanDiscussionReply{}, fmt.Errorf("discuss plan: %w", err)
+	}
+
+	var payload discussionJSON
+	if err := decodeModelJSON(content, &payload); err != nil {
+		return PlanDiscussionReply{}, fmt.Errorf("discuss plan: %w", err)
+	}
+
+	return PlanDiscussionReply{
+		Reply:   strings.TrimSpace(payload.Reply),
+		Updates: decodePlannedDinners(payload.Updates),
 	}, nil
 }
 
@@ -517,7 +585,14 @@ func formatRecipeUserPrompt(req RecipeRequest) string {
 
 func formatIntentUserPrompt(req IntentRequest) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Today: %s\n", req.Today)
+	fmt.Fprintf(&b, "Today: %s\n", formatTodayWithWeekday(req.Today))
+	if t, err := time.Parse(time.DateOnly, req.Today); err == nil {
+		b.WriteString("Upcoming 7 days:\n")
+		for i := range 7 {
+			d := t.AddDate(0, 0, i)
+			fmt.Fprintf(&b, "- %s (%s)\n", d.Format(time.DateOnly), d.Weekday().String())
+		}
+	}
 	fmt.Fprintf(&b, "Sender: %s (id=%s)\n", req.Sender.Name, req.Sender.ID)
 	if len(req.Members) > 0 {
 		b.WriteString("Household members:\n")
