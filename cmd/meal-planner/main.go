@@ -164,6 +164,7 @@ func newWebServer(database *sql.DB, magicLinkSender web.MagicLinkSender) (*web.S
 	server := web.NewServer(web.Config{
 		Auth:            authentication,
 		Households:      households,
+		Recipes:         recipes,
 		Database:        database,
 		ProviderConfigs: providerConfigs,
 		MagicLinkSender: magicLinkSender,

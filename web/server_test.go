@@ -18,6 +18,7 @@ import (
 	mealdb "github.com/griffdawg123/meal-planner/db"
 	"github.com/griffdawg123/meal-planner/household"
 	"github.com/griffdawg123/meal-planner/llm"
+	"github.com/griffdawg123/meal-planner/recipe"
 	"github.com/griffdawg123/meal-planner/web"
 	_ "modernc.org/sqlite"
 )
@@ -1706,5 +1707,196 @@ func TestPreferencesAndStaplesAPI(t *testing.T) {
 	env.server.ServeHTTP(aliceDelStapleRec, aliceDelStapleReq)
 	if aliceDelStapleRec.Code != http.StatusOK {
 		t.Fatalf("Alice DELETE staple: status = %d, body = %s", aliceDelStapleRec.Code, aliceDelStapleRec.Body.String())
+	}
+}
+
+func TestRecipesAPIAndURLImport(t *testing.T) {
+	const recipePageHTML = `<!doctype html>
+<html><head><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "Recipe",
+  "name": "Lentil Soup",
+  "description": "Cozy red lentil soup.",
+  "author": {"@type": "Person", "name": "Chef Sam"},
+  "recipeYield": "4 servings",
+  "recipeCuisine": "Mediterranean",
+  "recipeIngredient": ["200 g red lentils", "1 onion", "2 tbsp olive oil"],
+  "recipeInstructions": ["Saute onion in olive oil.", "Simmer lentils for 25 minutes."]
+}</script></head><body></body></html>`
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/lentil-soup":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(recipePageHTML))
+		case "/plain":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body>Just a blog post.</body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	env := newTestEnv(t, nil)
+	recipes := recipe.NewService(env.db)
+	env.server = web.NewServer(web.Config{
+		Auth:             env.auth,
+		Households:       env.households,
+		Recipes:          recipes,
+		RecipeHTTPClient: site.Client(),
+		Database:         env.db,
+		MagicLinkSender: web.MagicLinkSenderFunc(func(_ context.Context, email, verifyURL string) error {
+			env.sentLinks[email] = verifyURL
+			return nil
+		}),
+	})
+
+	_, _ = env.createLinkedMember(t, "House A", "Alice", "alice@example.com")
+	_, _ = env.createLinkedMember(t, "House B", "Bob", "bob@example.com")
+	aliceCookie := env.signIn(t, "alice@example.com")
+	bobCookie := env.signIn(t, "bob@example.com")
+
+	// Unauthenticated requests are rejected.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/recipes"},
+		{http.MethodPost, "/api/recipes"},
+		{http.MethodPost, "/api/recipes/import"},
+		{http.MethodDelete, "/api/recipes/any"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		env.server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s without session: status = %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Manual creation using free-text lines.
+	createReq := httptest.NewRequest(http.MethodPost, "/api/recipes", strings.NewReader(`{
+		"title": "Family Pasta",
+		"description": "Quick tomato pasta",
+		"portions": 3,
+		"ingredients_text": "300 g spaghetti\n2 cans crushed tomatoes\n1 tbsp olive oil",
+		"instructions_text": "Boil spaghetti.\nSimmer sauce and combine.",
+		"satisfies": ["italian", "vegetarian"],
+		"conflicts": ["gluten"]
+	}`))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.AddCookie(aliceCookie)
+	createRec := httptest.NewRecorder()
+	env.server.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/recipes: status = %d, body = %s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		Recipe struct {
+			ID          string `json:"id"`
+			Title       string `json:"title"`
+			Portions    int    `json:"portions"`
+			Ingredients []struct {
+				Name     string  `json:"name"`
+				Quantity float64 `json:"quantity"`
+				Unit     string  `json:"unit"`
+			} `json:"ingredients"`
+			Source struct {
+				Type string `json:"type"`
+			} `json:"source"`
+		} `json:"recipe"`
+	}
+	if err := json.NewDecoder(createRec.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created recipe: %v", err)
+	}
+	if created.Recipe.ID == "" || created.Recipe.Title != "Family Pasta" || created.Recipe.Portions != 3 ||
+		len(created.Recipe.Ingredients) != 3 || created.Recipe.Source.Type != "manual" {
+		t.Fatalf("unexpected created recipe: %+v", created.Recipe)
+	}
+
+	// URL import succeeds with Schema.org Recipe metadata.
+	importReq := httptest.NewRequest(http.MethodPost, "/api/recipes/import", strings.NewReader(`{"url":"`+site.URL+`/lentil-soup"}`))
+	importReq.Header.Set("Content-Type", "application/json")
+	importReq.AddCookie(aliceCookie)
+	importRec := httptest.NewRecorder()
+	env.server.ServeHTTP(importRec, importReq)
+	if importRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/recipes/import: status = %d, body = %s", importRec.Code, importRec.Body.String())
+	}
+	if !strings.Contains(importRec.Body.String(), `"Lentil Soup"`) || !strings.Contains(importRec.Body.String(), `"Chef Sam"`) {
+		t.Fatalf("import response missing title/author: %s", importRec.Body.String())
+	}
+
+	// Page without Schema.org Recipe returns 422 cleanly.
+	noMetaReq := httptest.NewRequest(http.MethodPost, "/api/recipes/import", strings.NewReader(`{"url":"`+site.URL+`/plain"}`))
+	noMetaReq.Header.Set("Content-Type", "application/json")
+	noMetaReq.AddCookie(aliceCookie)
+	noMetaRec := httptest.NewRecorder()
+	env.server.ServeHTTP(noMetaRec, noMetaReq)
+	if noMetaRec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("POST /api/recipes/import (no metadata): status = %d, want 422", noMetaRec.Code)
+	}
+
+	// Upstream HTTP 404 returns 502 with only the status code (no internal dial details).
+	notFoundReq := httptest.NewRequest(http.MethodPost, "/api/recipes/import", strings.NewReader(`{"url":"`+site.URL+`/missing"}`))
+	notFoundReq.Header.Set("Content-Type", "application/json")
+	notFoundReq.AddCookie(aliceCookie)
+	notFoundRec := httptest.NewRecorder()
+	env.server.ServeHTTP(notFoundRec, notFoundReq)
+	if notFoundRec.Code != http.StatusBadGateway || !strings.Contains(notFoundRec.Body.String(), "HTTP 404") {
+		t.Errorf("POST /api/recipes/import (404): status = %d body = %s", notFoundRec.Code, notFoundRec.Body.String())
+	}
+
+	// Default (nil) RecipeHTTPClient blocks loopback SSRF and does not leak dial/socket errors.
+	defaultServer := web.NewServer(web.Config{
+		Auth:       env.auth,
+		Households: env.households,
+		Recipes:    recipes,
+		Database:   env.db,
+	})
+	ssrfReq := httptest.NewRequest(http.MethodPost, "/api/recipes/import", strings.NewReader(`{"url":"`+site.URL+`/lentil-soup"}`))
+	ssrfReq.Header.Set("Content-Type", "application/json")
+	ssrfReq.AddCookie(aliceCookie)
+	ssrfRec := httptest.NewRecorder()
+	defaultServer.ServeHTTP(ssrfRec, ssrfReq)
+	if ssrfRec.Code != http.StatusBadRequest {
+		t.Errorf("POST /api/recipes/import (SSRF loopback): status = %d body = %s, want 400", ssrfRec.Code, ssrfRec.Body.String())
+	}
+	if strings.Contains(ssrfRec.Body.String(), "127.0.0.1") || strings.Contains(ssrfRec.Body.String(), "dial tcp") {
+		t.Errorf("SSRF error leaked internal details: %s", ssrfRec.Body.String())
+	}
+
+	// Household isolation: Bob sees no recipes and cannot delete Alice's.
+	bobListReq := httptest.NewRequest(http.MethodGet, "/api/recipes", nil)
+	bobListReq.AddCookie(bobCookie)
+	bobListRec := httptest.NewRecorder()
+	env.server.ServeHTTP(bobListRec, bobListReq)
+	if bobListRec.Code != http.StatusOK || !strings.Contains(bobListRec.Body.String(), `"recipes":[]`) {
+		t.Fatalf("Bob GET /api/recipes = %d %s, want empty list", bobListRec.Code, bobListRec.Body.String())
+	}
+
+	bobDelReq := httptest.NewRequest(http.MethodDelete, "/api/recipes/"+created.Recipe.ID, nil)
+	bobDelReq.AddCookie(bobCookie)
+	bobDelRec := httptest.NewRecorder()
+	env.server.ServeHTTP(bobDelRec, bobDelReq)
+	if bobDelRec.Code != http.StatusNotFound {
+		t.Fatalf("Bob DELETE Alice's recipe: status = %d, want 404", bobDelRec.Code)
+	}
+
+	// Alice lists both recipes and deletes the manual one.
+	aliceListReq := httptest.NewRequest(http.MethodGet, "/api/recipes", nil)
+	aliceListReq.AddCookie(aliceCookie)
+	aliceListRec := httptest.NewRecorder()
+	env.server.ServeHTTP(aliceListRec, aliceListReq)
+	if aliceListRec.Code != http.StatusOK ||
+		!strings.Contains(aliceListRec.Body.String(), `"Family Pasta"`) ||
+		!strings.Contains(aliceListRec.Body.String(), `"Lentil Soup"`) {
+		t.Fatalf("Alice GET /api/recipes = %d %s", aliceListRec.Code, aliceListRec.Body.String())
+	}
+
+	aliceDelReq := httptest.NewRequest(http.MethodDelete, "/api/recipes/"+created.Recipe.ID, nil)
+	aliceDelReq.AddCookie(aliceCookie)
+	aliceDelRec := httptest.NewRecorder()
+	env.server.ServeHTTP(aliceDelRec, aliceDelReq)
+	if aliceDelRec.Code != http.StatusOK {
+		t.Fatalf("Alice DELETE recipe: status = %d, body = %s", aliceDelRec.Code, aliceDelRec.Body.String())
 	}
 }
